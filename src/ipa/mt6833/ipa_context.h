@@ -1,0 +1,74 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/*
+ * Copyright (C) 2021, Google Inc.
+ * Copyright (C) 2024, Ideas On Board
+ *
+ * MediaTek MT6833 IPA context
+ */
+
+#pragma once
+
+#include <memory>
+
+#include <linux/media/mediatek/mt6833-isp.h>
+
+#include <libcamera/controls.h>
+
+#include <libcamera/ipa/core_ipa_interface.h>
+
+#include <libipa/agc.h>
+#include <libipa/awb.h>
+#include <libipa/camera_sensor_helper.h>
+#include <libipa/ccm.h>
+#include <libipa/fc_queue.h>
+#include <libipa/gamma.h>
+
+namespace libcamera {
+
+namespace ipa::mt6833 {
+
+struct IPASessionConfiguration {
+	agc::Session agc;
+	/* Red, or blue, pixels in a window of the statistics */
+	unsigned int windowPixels;
+};
+
+struct IPAActiveState {
+	agc::ActiveState agc;
+	awb::ActiveState awb;
+	ccm::ActiveState ccm;
+	gamma::ActiveState gamma;
+};
+
+struct IPAFrameContext : public FrameContext {
+	agc::FrameContext agc;
+	awb::FrameContext awb;
+	ccm::FrameContext ccm;
+	gamma::FrameContext gamma;
+
+	struct {
+		uint32_t exposure;
+		double gain;
+	} sensor;
+};
+
+struct IPAContext {
+	IPAContext(unsigned int frameContextSize)
+		: frameContexts(frameContextSize)
+	{
+	}
+
+	IPACameraSensorInfo sensorInfo;
+	ControlInfoMap sensorControls;
+	std::unique_ptr<CameraSensorHelper> camHelper;
+
+	IPASessionConfiguration configuration;
+	IPAActiveState activeState;
+	FCQueue<IPAFrameContext> frameContexts;
+
+	ControlInfoMap::Map ctrlMap;
+};
+
+} /* namespace ipa::mt6833 */
+
+} /* namespace libcamera */

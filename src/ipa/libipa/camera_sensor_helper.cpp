@@ -774,6 +774,18 @@ public:
 };
 REGISTER_CAMERA_SENSOR_HELPER("ov2740", CameraSensorHelperOv2740)
 
+class CameraSensorHelperOv48b : public CameraSensorHelper
+{
+public:
+	CameraSensorHelperOv48b()
+	{
+		/* From Linux kernel driver: 0x40 at 10bits. */
+		blackLevel_ = 4096;
+		gain_ = AnalogueGainLinear{ 1, 0, 0, 256 };
+	}
+};
+REGISTER_CAMERA_SENSOR_HELPER("ov48b", CameraSensorHelperOv48b)
+
 class CameraSensorHelperOv4689 : public CameraSensorHelper
 {
 public:
