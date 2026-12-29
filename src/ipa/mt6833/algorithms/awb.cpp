@@ -122,13 +122,18 @@ void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	awb_.prepare(context.activeState.awb, frameContext.awb);
 
 	const RGB<double> &gains = frameContext.awb.gains;
-	auto config = params->raw.block<RawBlock::Wb>();
-	config.setEnabled(true);
+	auto fill = [&](auto config) {
+		config.setEnabled(true);
 
-	config->r = UQ<4, 9>(static_cast<float>(gains.r())).quantized();
-	config->gr = UQ<4, 9>(static_cast<float>(gains.g())).quantized();
-	config->gb = config->gr;
-	config->b = UQ<4, 9>(static_cast<float>(gains.b())).quantized();
+		config->r = UQ<4, 9>(static_cast<float>(gains.r())).quantized();
+		config->gr = UQ<4, 9>(static_cast<float>(gains.g())).quantized();
+		config->gb = config->gr;
+		config->b = UQ<4, 9>(static_cast<float>(gains.b())).quantized();
+	};
+
+	fill(params->raw.block<RawBlock::Wb>());
+	if (params->photo)
+		fill(params->photo->block<DipBlock::Wb>());
 }
 
 /**

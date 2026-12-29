@@ -9,6 +9,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 
 #include <linux/media/mediatek/mt6833-isp.h>
 
@@ -34,6 +35,9 @@ struct IPASessionConfiguration {
 };
 
 struct IPAActiveState {
+	struct {
+		std::optional<uint32_t> position;
+	} af;
 	agc::ActiveState agc;
 	awb::ActiveState awb;
 	ccm::ActiveState ccm;
@@ -50,6 +54,11 @@ struct IPAFrameContext : public FrameContext {
 		uint32_t exposure;
 		double gain;
 	} sensor;
+
+	struct {
+		bool havePrevious;
+		bool usesPrevious;
+	} dip;
 };
 
 struct IPAContext {

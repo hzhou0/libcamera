@@ -23,13 +23,16 @@ interface IPAMT6833Interface {
 	unmapBuffers(array<uint32> ids);
 
 	[async] queueRequest(uint32 frame, libcamera.ControlList controls);
-	[async] computeParams(uint32 frame, uint32 rawBufferId, uint32 dipBufferId);
+	[async] computeParams(uint32 frame, uint32 rawBufferId, uint32 dipBufferId,
+			      uint32 photoBufferId, bool havePrevious);
 	[async] processStats(uint32 frame, uint32 bufferId,
 			     libcamera.ControlList sensorControls);
 };
 
 interface IPAMT6833EventInterface {
-	paramsComputed(uint32 frame, uint32 rawBytesUsed, uint32 dipBytesUsed);
+	paramsComputed(uint32 frame, uint32 rawBytesUsed, uint32 dipBytesUsed,
+		       uint32 photoBytesUsed, bool usesPrevious);
 	metadataReady(uint32 frame, libcamera.ControlList metadata);
 	setSensorControls(libcamera.ControlList sensorControls);
+	setLensPosition(uint32 position);
 };

@@ -41,6 +41,7 @@
 #include <libcamera/ipa/mt6833_ipa_proxy.h>
 
 #include "libcamera/internal/camera.h"
+#include "libcamera/internal/camera_lens.h"
 #include "libcamera/internal/camera_sensor.h"
 #include "libcamera/internal/camera_sensor_properties.h"
 #include "libcamera/internal/delayed_controls.h"
@@ -78,15 +79,21 @@ constexpr unsigned int kRawPadScaled = 2;
 
 struct RawFormat {
 	PixelFormat pixelFormat;
+	/* Between the raw unit and the DIP, for photos */
+	uint32_t fullFourcc;
 	/* Between the raw unit and the DIP */
 	uint32_t scaledFourcc;
 };
 
 const std::map<unsigned int, RawFormat> kRawFormats = {
-	{ MEDIA_BUS_FMT_SBGGR10_1X10, { formats::SBGGR10, V4L2_PIX_FMT_MTISP_SBGGR10F } },
-	{ MEDIA_BUS_FMT_SGBRG10_1X10, { formats::SGBRG10, V4L2_PIX_FMT_MTISP_SGBRG10F } },
-	{ MEDIA_BUS_FMT_SGRBG10_1X10, { formats::SGRBG10, V4L2_PIX_FMT_MTISP_SGRBG10F } },
-	{ MEDIA_BUS_FMT_SRGGB10_1X10, { formats::SRGGB10, V4L2_PIX_FMT_MTISP_SRGGB10F } },
+	{ MEDIA_BUS_FMT_SBGGR10_1X10, { formats::SBGGR10, V4L2_PIX_FMT_MTISP_SBGGR10,
+					V4L2_PIX_FMT_MTISP_SBGGR10F } },
+	{ MEDIA_BUS_FMT_SGBRG10_1X10, { formats::SGBRG10, V4L2_PIX_FMT_MTISP_SGBRG10,
+					V4L2_PIX_FMT_MTISP_SGBRG10F } },
+	{ MEDIA_BUS_FMT_SGRBG10_1X10, { formats::SGRBG10, V4L2_PIX_FMT_MTISP_SGRBG10,
+					V4L2_PIX_FMT_MTISP_SGRBG10F } },
+	{ MEDIA_BUS_FMT_SRGGB10_1X10, { formats::SRGGB10, V4L2_PIX_FMT_MTISP_SRGGB10,
+					V4L2_PIX_FMT_MTISP_SRGGB10F } },
 };
 
 /* Buffers and progress of one request */
@@ -98,10 +105,18 @@ struct FrameInfo {
 	FrameBuffer *stats;
 	FrameBuffer *rawParams;
 	FrameBuffer *dipParams;
+	/* The last request's result, for the DIP to read */
+	std::unique_ptr<FrameBuffer> previous;
+	/* Only with a photo */
+	FrameBuffer *full;
+	FrameBuffer *photoParams;
 
 	bool rawParamsDone;
 	bool dipParamsDone;
+	bool previousDone;
 	bool scaledDone;
+	bool fullDone;
+	bool photoParamsDone;
 	bool metadataDone;
 };
 
@@ -135,6 +150,9 @@ public:
 	void dipInputReady(FrameBuffer *buffer);
 	void dipOutputReady(FrameBuffer *buffer);
 	void dipParamsReady(FrameBuffer *buffer);
+	void dipPreviousReady(FrameBuffer *buffer);
+	void photoInputReady(FrameBuffer *buffer);
+	void photoParamsReady(FrameBuffer *buffer);
 
 	std::unique_ptr<CameraSensor> sensor_;
 	unsigned int seninfPad_ = 0;
@@ -145,23 +163,29 @@ public:
 
 	Stream yuvStream_;
 	Stream rawStream_;
+	Stream photoStream_;
 	bool yuvActive_ = false;
 	bool rawActive_ = false;
+	bool photoActive_ = false;
 
 	bool running_ = false;
 	std::queue<Request *> pendingRequests_;
 	std::map<unsigned int, FrameInfo> frames_;
+	std::vector<FrameBuffer::Plane> lastOutput_;
 
 private:
 	int loadIPA();
 
+	std::unique_ptr<FrameBuffer> takePrevious(const FrameBuffer *output);
 	FrameInfo *findFrame(FrameBuffer *buffer, FrameBuffer *FrameInfo::*member);
 	void tryComplete(FrameInfo *info);
 
 	void paramsComputed(unsigned int frame, unsigned int rawBytesUsed,
-			    unsigned int dipBytesUsed);
+			    unsigned int dipBytesUsed, unsigned int photoBytesUsed,
+			    bool usesPrevious);
 	void metadataReady(unsigned int frame, const ControlList &metadata);
 	void setSensorControls(const ControlList &sensorControls);
+	void setLensPosition(unsigned int position);
 };
 
 class MT6833CameraConfiguration : public CameraConfiguration
@@ -218,11 +242,17 @@ public:
 	std::unique_ptr<V4L2VideoDevice> dipInput_;
 	std::unique_ptr<V4L2VideoDevice> dipOutput_;
 	std::unique_ptr<V4L2VideoDevice> dipParams_;
+	std::unique_ptr<V4L2VideoDevice> dipPrevious_;
+	std::unique_ptr<V4L2VideoDevice> photoInput_;
+	std::unique_ptr<V4L2VideoDevice> photoOutput_;
+	std::unique_ptr<V4L2VideoDevice> photoParams_;
 
 	std::queue<FrameBuffer *> freeScaled_;
 	std::queue<FrameBuffer *> freeStats_;
 	std::queue<FrameBuffer *> freeRawParams_;
 	std::queue<FrameBuffer *> freeDipParams_;
+	std::queue<FrameBuffer *> freeFull_;
+	std::queue<FrameBuffer *> freePhotoParams_;
 
 private:
 	MT6833CameraData *cameraData(Camera *camera)
@@ -234,6 +264,8 @@ private:
 	int configureScaled(const V4L2SubdeviceFormat &sensorFormat,
 			    const StreamConfiguration &cfg);
 	int configureFull(const V4L2SubdeviceFormat &sensorFormat);
+	int configurePhoto(const V4L2SubdeviceFormat &sensorFormat,
+			   const StreamConfiguration &cfg);
 
 	int allocateBuffers(MT6833CameraData *data);
 	void freeBuffers(MT6833CameraData *data);
@@ -249,6 +281,8 @@ private:
 	Buffers statsBuffers_;
 	Buffers rawParamsBuffers_;
 	Buffers dipParamsBuffers_;
+	Buffers fullBuffers_;
+	Buffers photoParamsBuffers_;
 	std::vector<IPABuffer> ipaBuffers_;
 };
 
@@ -306,6 +340,7 @@ int MT6833CameraData::loadIPA()
 	ipa_->paramsComputed.connect(this, &MT6833CameraData::paramsComputed);
 	ipa_->metadataReady.connect(this, &MT6833CameraData::metadataReady);
 	ipa_->setSensorControls.connect(this, &MT6833CameraData::setSensorControls);
+	ipa_->setLensPosition.connect(this, &MT6833CameraData::setLensPosition);
 
 	/* The limits of the controls come from the largest format. */
 	std::vector<unsigned int> codes = utils::map_keys(kRawFormats);
@@ -357,6 +392,29 @@ FrameInfo *MT6833CameraData::findFrame(FrameBuffer *buffer, FrameBuffer *FrameIn
 	return nullptr;
 }
 
+/*
+ * The application may already use or free the last buffer that it got, so the
+ * DIP reads the same memory through a buffer of its own.
+ */
+std::unique_ptr<FrameBuffer> MT6833CameraData::takePrevious(const FrameBuffer *output)
+{
+	std::vector<FrameBuffer::Plane> last{ output->planes().begin(),
+					      output->planes().end() };
+	std::swap(last, lastOutput_);
+
+	/* Reading and writing the same picture doesn't work. */
+	if (last.empty() || (last[0].fd == lastOutput_[0].fd &&
+			     last[0].offset == lastOutput_[0].offset))
+		return nullptr;
+
+	auto previous = std::make_unique<FrameBuffer>(last);
+	std::span<FrameMetadata::Plane> planes = previous->_d()->metadata().planes();
+	for (const auto &[i, plane] : utils::enumerate(last))
+		planes[i].bytesused = plane.length;
+
+	return previous;
+}
+
 void MT6833CameraData::queuePendingRequests()
 {
 	PipelineHandlerMT6833 *handler = pipe();
@@ -374,6 +432,9 @@ void MT6833CameraData::queuePendingRequests()
 			return;
 
 		Request *request = pendingRequests_.front();
+		FrameBuffer *photo = request->findBuffer(&photoStream_);
+		if (photo && (handler->freeFull_.empty() || handler->freePhotoParams_.empty()))
+			return;
 		pendingRequests_.pop();
 
 		FrameInfo info{};
@@ -386,12 +447,27 @@ void MT6833CameraData::queuePendingRequests()
 			info.scaled = take(handler->freeScaled_);
 		info.scaledDone = !yuvActive_;
 		/* Without a buffer for the result, the DIP has nothing to do. */
-		info.dipParamsDone = !request->findBuffer(&yuvStream_);
-		frames_[info.id] = info;
+		FrameBuffer *output = request->findBuffer(&yuvStream_);
+		info.dipParamsDone = !output;
+		if (output)
+			info.previous = takePrevious(output);
+		info.previousDone = !info.previous;
+		if (photo) {
+			info.full = take(handler->freeFull_);
+			info.photoParams = take(handler->freePhotoParams_);
+		}
+		info.fullDone = !photo;
+		info.photoParamsDone = !photo;
 
-		ipa_->queueRequest(info.id, request->controls());
-		ipa_->computeParams(info.id, info.rawParams->cookie(),
-				    info.dipParams->cookie());
+		unsigned int id = info.id;
+		unsigned int rawParams = info.rawParams->cookie();
+		unsigned int dipParams = info.dipParams->cookie();
+		unsigned int photoParams = photo ? info.photoParams->cookie() : 0;
+		bool havePrevious = !!info.previous;
+		frames_[id] = std::move(info);
+
+		ipa_->queueRequest(id, request->controls());
+		ipa_->computeParams(id, rawParams, dipParams, photoParams, havePrevious);
 	}
 }
 
@@ -413,7 +489,8 @@ void MT6833CameraData::tryComplete(FrameInfo *info)
 	Request *request = info->request;
 
 	if (request->hasPendingBuffers() || !info->rawParamsDone || !info->dipParamsDone ||
-	    !info->scaledDone || !info->metadataDone)
+	    !info->previousDone || !info->scaledDone || !info->fullDone ||
+	    !info->photoParamsDone || !info->metadataDone)
 		return;
 
 	PipelineHandlerMT6833 *handler = pipe();
@@ -423,6 +500,10 @@ void MT6833CameraData::tryComplete(FrameInfo *info)
 	handler->freeDipParams_.push(info->dipParams);
 	if (info->scaled)
 		handler->freeScaled_.push(info->scaled);
+	if (info->full) {
+		handler->freeFull_.push(info->full);
+		handler->freePhotoParams_.push(info->photoParams);
+	}
 	frames_.erase(info->id);
 
 	pipe()->completeRequest(request);
@@ -430,7 +511,8 @@ void MT6833CameraData::tryComplete(FrameInfo *info)
 }
 
 void MT6833CameraData::paramsComputed(unsigned int frame, unsigned int rawBytesUsed,
-				      unsigned int dipBytesUsed)
+				      unsigned int dipBytesUsed, unsigned int photoBytesUsed,
+				      bool usesPrevious)
 {
 	auto it = frames_.find(frame);
 	if (!running_ || it == frames_.end())
@@ -441,6 +523,10 @@ void MT6833CameraData::paramsComputed(unsigned int frame, unsigned int rawBytesU
 
 	info.dipParams->_d()->metadata().planes()[0].bytesused = dipBytesUsed;
 	info.rawParams->_d()->metadata().planes()[0].bytesused = rawBytesUsed;
+	if (!usesPrevious) {
+		info.previous.reset();
+		info.previousDone = true;
+	}
 
 	handler->rawParams_->queueBuffer(info.rawParams);
 	handler->stats_->queueBuffer(info.stats);
@@ -448,6 +534,10 @@ void MT6833CameraData::paramsComputed(unsigned int frame, unsigned int rawBytesU
 		handler->scaled_->queueBuffer(info.scaled);
 	if (FrameBuffer *full = info.request->findBuffer(&rawStream_))
 		handler->full_->queueBuffer(full);
+	if (info.full) {
+		info.photoParams->_d()->metadata().planes()[0].bytesused = photoBytesUsed;
+		handler->full_->queueBuffer(info.full);
+	}
 }
 
 void MT6833CameraData::metadataReady(unsigned int frame, const ControlList &metadata)
@@ -467,6 +557,13 @@ void MT6833CameraData::setSensorControls(const ControlList &sensorControls)
 	delayedCtrls_->push(sensorControls);
 }
 
+void MT6833CameraData::setLensPosition(unsigned int position)
+{
+	CameraLens *lens = sensor_->focusLens();
+	if (lens && running_)
+		lens->setFocusPosition(position);
+}
+
 void MT6833CameraData::frameStart(uint32_t sequence)
 {
 	if (running_)
@@ -477,6 +574,26 @@ void MT6833CameraData::fullReady(FrameBuffer *buffer)
 {
 	if (!running_)
 		return;
+
+	if (FrameInfo *info = findFrame(buffer, &FrameInfo::full)) {
+		PipelineHandlerMT6833 *handler = pipe();
+		FrameBuffer *output = info->request->findBuffer(&photoStream_);
+
+		/* No photo is better than one with an old or incomplete picture. */
+		if (buffer->metadata().status != FrameMetadata::FrameSuccess) {
+			output->_d()->cancel();
+			pipe()->completeBuffer(info->request, output);
+			info->fullDone = true;
+			info->photoParamsDone = true;
+			tryComplete(info);
+			return;
+		}
+
+		handler->photoParams_->queueBuffer(info->photoParams);
+		handler->photoOutput_->queueBuffer(output);
+		handler->photoInput_->queueBuffer(buffer);
+		return;
+	}
 
 	Request *request = buffer->request();
 	auto it = frames_.find(request->sequence());
@@ -501,6 +618,8 @@ void MT6833CameraData::scaledReady(FrameBuffer *buffer)
 	}
 
 	handler->dipParams_->queueBuffer(info->dipParams);
+	if (info->previous)
+		handler->dipPrevious_->queueBuffer(info->previous.get());
 	handler->dipOutput_->queueBuffer(output);
 	handler->dipInput_->queueBuffer(buffer);
 }
@@ -555,6 +674,38 @@ void MT6833CameraData::dipParamsReady(FrameBuffer *buffer)
 	tryComplete(info);
 }
 
+void MT6833CameraData::dipPreviousReady(FrameBuffer *buffer)
+{
+	auto it = std::find_if(frames_.begin(), frames_.end(), [&](const auto &frame) {
+		return frame.second.previous.get() == buffer;
+	});
+	if (!running_ || it == frames_.end())
+		return;
+
+	it->second.previousDone = true;
+	tryComplete(&it->second);
+}
+
+void MT6833CameraData::photoInputReady(FrameBuffer *buffer)
+{
+	FrameInfo *info = findFrame(buffer, &FrameInfo::full);
+	if (!running_ || !info)
+		return;
+
+	info->fullDone = true;
+	tryComplete(info);
+}
+
+void MT6833CameraData::photoParamsReady(FrameBuffer *buffer)
+{
+	FrameInfo *info = findFrame(buffer, &FrameInfo::photoParams);
+	if (!running_ || !info)
+		return;
+
+	info->photoParamsDone = true;
+	tryComplete(info);
+}
+
 /* -----------------------------------------------------------------------------
  * Configuration
  */
@@ -572,14 +723,29 @@ CameraConfiguration::Status MT6833CameraConfiguration::validate()
 	if (orientation != requestedOrientation)
 		status = Adjusted;
 
-	/* One stream of each kind */
-	bool haveRaw = false;
+	/* The scaler covers all other sizes, so the sensor always runs in full. */
+	std::vector<unsigned int> codes = utils::map_keys(kRawFormats);
+	sensorFormat_ = sensor->getFormat(codes, sensor->resolution());
+	if (!sensorFormat_.code)
+		return Invalid;
+
+	/* Photos have the sensor's size, everything else goes through the scaler. */
+	auto isRaw = [](const StreamConfiguration &cfg) {
+		return PixelFormatInfo::info(cfg.pixelFormat).colourEncoding ==
+		       PixelFormatInfo::ColourEncodingRAW;
+	};
+	auto isPhoto = [&](const StreamConfiguration &cfg) {
+		return !isRaw(cfg) && cfg.size == sensorFormat_.size;
+	};
+
+	/*
+	 * One preview, and one raw or photo stream. These two share the raw unit's
+	 * output.
+	 */
+	bool haveFull = false;
 	bool haveYuv = false;
 	for (auto it = config_.begin(); it != config_.end();) {
-		const PixelFormatInfo &info = PixelFormatInfo::info(it->pixelFormat);
-		bool &have = info.colourEncoding == PixelFormatInfo::ColourEncodingRAW
-				     ? haveRaw
-				     : haveYuv;
+		bool &have = isRaw(*it) || isPhoto(*it) ? haveFull : haveYuv;
 		if (have) {
 			it = config_.erase(it);
 			status = Adjusted;
@@ -590,21 +756,18 @@ CameraConfiguration::Status MT6833CameraConfiguration::validate()
 		++it;
 	}
 
-	/* The scaler covers all other sizes, so the sensor always runs in full. */
-	std::vector<unsigned int> codes = utils::map_keys(kRawFormats);
-	sensorFormat_ = sensor->getFormat(codes, sensor->resolution());
-	if (!sensorFormat_.code)
-		return Invalid;
-
 	for (StreamConfiguration &cfg : config_) {
 		const StreamConfiguration original = cfg;
-		const PixelFormatInfo &info = PixelFormatInfo::info(cfg.pixelFormat);
 
-		if (info.colourEncoding == PixelFormatInfo::ColourEncodingRAW) {
+		if (isRaw(cfg)) {
 			cfg.pixelFormat = kRawFormats.at(sensorFormat_.code).pixelFormat;
 			cfg.size = sensorFormat_.size;
 			cfg.colorSpace = ColorSpace::Raw;
 			cfg.setStream(&data_->rawStream_);
+		} else if (isPhoto(cfg)) {
+			cfg.pixelFormat = formats::NV12;
+			cfg.colorSpace = ColorSpace::Sycc;
+			cfg.setStream(&data_->photoStream_);
 		} else {
 			cfg.pixelFormat = formats::NV12;
 			cfg.size.boundTo(kYuvMaxSize);
@@ -640,24 +803,28 @@ PipelineHandlerMT6833::generateConfiguration(Camera *camera, std::span<const Str
 	if (roles.empty())
 		return config;
 
+	std::vector<unsigned int> codes = utils::map_keys(kRawFormats);
+	V4L2SubdeviceFormat format =
+		data->sensor_->getFormat(codes, data->sensor_->resolution());
+
 	for (const StreamRole role : roles) {
 		std::map<PixelFormat, std::vector<SizeRange>> formats;
 		Size size;
 		PixelFormat pixelFormat;
 
 		if (role == StreamRole::Raw) {
-			std::vector<unsigned int> codes = utils::map_keys(kRawFormats);
-			V4L2SubdeviceFormat format =
-				data->sensor_->getFormat(codes, data->sensor_->resolution());
-
 			pixelFormat = kRawFormats.at(format.code).pixelFormat;
 			size = format.size;
 			formats[pixelFormat] = { SizeRange(size) };
 		} else {
 			pixelFormat = formats::NV12;
-			size = role == StreamRole::StillCapture ? kYuvMaxSize : kYuvDefaultSize;
+			size = kYuvDefaultSize;
 			formats[pixelFormat] = { SizeRange(kYuvMinSize, kYuvMaxSize,
 							   kYuvAlignWidth, kYuvAlignHeight) };
+			if (role == StreamRole::StillCapture) {
+				size = format.size;
+				formats[pixelFormat].push_back(SizeRange(size));
+			}
 		}
 
 		StreamConfiguration cfg{ StreamFormats{ formats } };
@@ -735,8 +902,15 @@ int PipelineHandlerMT6833::configureScaled(const V4L2SubdeviceFormat &sensorForm
 	if (ret)
 		return ret;
 
+	V4L2DeviceFormat previousFormat = yuvFormat;
+	ret = dipPrevious_->setFormat(&previousFormat);
+	if (ret)
+		return ret;
+
 	if (format.size != cfg.size || deviceFormat.size != cfg.size ||
-	    yuvFormat.size != cfg.size || yuvFormat.planes[0].bpl != cfg.stride) {
+	    yuvFormat.size != cfg.size || yuvFormat.planes[0].bpl != cfg.stride ||
+	    previousFormat.size != cfg.size ||
+	    previousFormat.planes[0].bpl != cfg.stride) {
 		LOG(MT6833, Error) << "Unable to configure " << cfg.toString();
 		return -EINVAL;
 	}
@@ -755,22 +929,58 @@ int PipelineHandlerMT6833::configureFull(const V4L2SubdeviceFormat &sensorFormat
 	return full_->setFormat(&format);
 }
 
+int PipelineHandlerMT6833::configurePhoto(const V4L2SubdeviceFormat &sensorFormat,
+					  const StreamConfiguration &cfg)
+{
+	V4L2DeviceFormat rawFormat{};
+	rawFormat.fourcc = V4L2PixelFormat(kRawFormats.at(sensorFormat.code).fullFourcc);
+	rawFormat.size = sensorFormat.size;
+	int ret = full_->setFormat(&rawFormat);
+	if (ret)
+		return ret;
+
+	ret = photoInput_->setFormat(&rawFormat);
+	if (ret)
+		return ret;
+
+	V4L2DeviceFormat yuvFormat{};
+	yuvFormat.fourcc = photoOutput_->toV4L2PixelFormat(cfg.pixelFormat);
+	yuvFormat.size = cfg.size;
+	yuvFormat.planesCount = 1;
+	yuvFormat.planes[0].bpl = cfg.stride;
+	ret = photoOutput_->setFormat(&yuvFormat);
+	if (ret)
+		return ret;
+
+	if (rawFormat.size != cfg.size || yuvFormat.size != cfg.size ||
+	    yuvFormat.planes[0].bpl != cfg.stride) {
+		LOG(MT6833, Error) << "Unable to configure " << cfg.toString();
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
 int PipelineHandlerMT6833::configure(Camera *camera, CameraConfiguration *c)
 {
 	MT6833CameraConfiguration *config = static_cast<MT6833CameraConfiguration *>(c);
 	MT6833CameraData *data = cameraData(camera);
 	const StreamConfiguration *yuvConfig = nullptr;
+	const StreamConfiguration *photoConfig = nullptr;
 
 	data->rawActive_ = false;
 	for (const StreamConfiguration &cfg : *config) {
 		if (cfg.stream() == &data->yuvStream_)
 			yuvConfig = &cfg;
+		else if (cfg.stream() == &data->photoStream_)
+			photoConfig = &cfg;
 		else
 			data->rawActive_ = true;
 	}
 	data->yuvActive_ = yuvConfig;
+	data->photoActive_ = photoConfig;
 
-	int ret = setLinks(data->rawActive_, data->yuvActive_);
+	int ret = setLinks(data->rawActive_ || data->photoActive_, data->yuvActive_);
 	if (ret)
 		return ret;
 
@@ -789,6 +999,12 @@ int PipelineHandlerMT6833::configure(Camera *camera, CameraConfiguration *c)
 
 	if (data->rawActive_) {
 		ret = configureFull(sensorFormat);
+		if (ret)
+			return ret;
+	}
+
+	if (photoConfig) {
+		ret = configurePhoto(sensorFormat, *photoConfig);
 		if (ret)
 			return ret;
 	}
@@ -833,6 +1049,8 @@ int PipelineHandlerMT6833::exportFrameBuffers(Camera *camera, Stream *stream,
 
 	if (stream == &data->yuvStream_)
 		return dipOutput_->exportBuffers(count, buffers);
+	if (stream == &data->photoStream_)
+		return photoOutput_->exportBuffers(count, buffers);
 
 	return full_->exportBuffers(count, buffers);
 }
@@ -868,6 +1086,11 @@ int PipelineHandlerMT6833::allocateBuffers(MT6833CameraData *data)
 	ret = allocate(dipParams_.get(), dipParamsBuffers_, freeDipParams_, true);
 	if (ret)
 		return ret;
+	if (data->photoActive_) {
+		ret = allocate(photoParams_.get(), photoParamsBuffers_, freePhotoParams_, true);
+		if (ret)
+			return ret;
+	}
 	data->ipa_->mapBuffers(ipaBuffers_, false);
 
 	std::size_t numParams = ipaBuffers_.size();
@@ -882,6 +1105,18 @@ int PipelineHandlerMT6833::allocateBuffers(MT6833CameraData *data)
 			return ret;
 	}
 
+	if (data->photoActive_) {
+		ret = allocate(full_.get(), fullBuffers_, freeFull_, false);
+		if (ret)
+			return ret;
+		ret = photoInput_->importBuffers(kBufferCount);
+		if (ret)
+			return ret;
+		ret = photoOutput_->importBuffers(data->photoStream_.configuration().bufferCount);
+		if (ret)
+			return ret;
+	}
+
 	if (!data->yuvActive_)
 		return 0;
 
@@ -892,7 +1127,12 @@ int PipelineHandlerMT6833::allocateBuffers(MT6833CameraData *data)
 	if (ret)
 		return ret;
 
-	return dipOutput_->importBuffers(data->yuvStream_.configuration().bufferCount);
+	unsigned int count = data->yuvStream_.configuration().bufferCount;
+	ret = dipPrevious_->importBuffers(count);
+	if (ret)
+		return ret;
+
+	return dipOutput_->importBuffers(count);
 }
 
 void PipelineHandlerMT6833::freeBuffers(MT6833CameraData *data)
@@ -907,15 +1147,21 @@ void PipelineHandlerMT6833::freeBuffers(MT6833CameraData *data)
 	freeStats_ = {};
 	freeRawParams_ = {};
 	freeDipParams_ = {};
+	freeFull_ = {};
+	freePhotoParams_ = {};
 
 	scaledBuffers_.clear();
 	statsBuffers_.clear();
 	rawParamsBuffers_.clear();
 	dipParamsBuffers_.clear();
+	fullBuffers_.clear();
+	photoParamsBuffers_.clear();
 
 	for (V4L2VideoDevice *device : { full_.get(), scaled_.get(), stats_.get(),
 					 rawParams_.get(), dipInput_.get(),
-					 dipOutput_.get(), dipParams_.get() })
+					 dipOutput_.get(), dipParams_.get(),
+					 dipPrevious_.get(), photoInput_.get(),
+					 photoOutput_.get(), photoParams_.get() })
 		device->releaseBuffers();
 }
 
@@ -924,9 +1170,12 @@ int PipelineHandlerMT6833::startDevices(MT6833CameraData *data)
 	std::vector<V4L2VideoDevice *> devices;
 
 	if (data->yuvActive_)
-		devices = { dipParams_.get(), dipOutput_.get(), dipInput_.get(),
-			    scaled_.get() };
-	if (data->rawActive_)
+		devices = { dipParams_.get(), dipPrevious_.get(), dipOutput_.get(),
+			    dipInput_.get(), scaled_.get() };
+	if (data->photoActive_)
+		devices.insert(devices.end(), { photoParams_.get(), photoOutput_.get(),
+						photoInput_.get() });
+	if (data->rawActive_ || data->photoActive_)
 		devices.push_back(full_.get());
 	devices.insert(devices.end(), { rawParams_.get(), stats_.get() });
 
@@ -943,7 +1192,9 @@ void PipelineHandlerMT6833::stopDevices()
 {
 	for (V4L2VideoDevice *device : { stats_.get(), rawParams_.get(), full_.get(),
 					 scaled_.get(), dipInput_.get(), dipOutput_.get(),
-					 dipParams_.get() })
+					 dipPrevious_.get(), dipParams_.get(),
+					 photoInput_.get(), photoOutput_.get(),
+					 photoParams_.get() })
 		device->streamOff();
 }
 
@@ -956,11 +1207,12 @@ int PipelineHandlerMT6833::start(Camera *camera, [[maybe_unused]] const ControlL
 		goto error;
 
 	data->delayedCtrls_->reset();
+	data->lastOutput_.clear();
+	data->running_ = true;
+
 	ret = data->ipa_->start();
 	if (ret)
 		goto error;
-
-	data->running_ = true;
 
 	ret = raw_->setFrameStartEnabled(true);
 	if (ret)
@@ -973,11 +1225,11 @@ int PipelineHandlerMT6833::start(Camera *camera, [[maybe_unused]] const ControlL
 	return 0;
 
 error_stop:
-	data->running_ = false;
 	stopDevices();
 	raw_->setFrameStartEnabled(false);
 	data->ipa_->stop();
 error:
+	data->running_ = false;
 	freeBuffers(data);
 	LOG(MT6833, Error) << "Failed to start camera " << camera->id();
 
@@ -993,7 +1245,12 @@ void PipelineHandlerMT6833::stopDevice(Camera *camera)
 	raw_->setFrameStartEnabled(false);
 	data->ipa_->stop();
 
+	/* Holding a position takes power. */
+	if (CameraLens *lens = data->sensor_->focusLens())
+		lens->setFocusPosition(0);
+
 	data->cancelRequests();
+	data->lastOutput_.clear();
 	freeBuffers(data);
 }
 
@@ -1035,8 +1292,12 @@ int PipelineHandlerMT6833::createCamera(MediaPad *sink)
 	dipInput_->bufferReady.connect(d, &MT6833CameraData::dipInputReady);
 	dipOutput_->bufferReady.connect(d, &MT6833CameraData::dipOutputReady);
 	dipParams_->bufferReady.connect(d, &MT6833CameraData::dipParamsReady);
+	dipPrevious_->bufferReady.connect(d, &MT6833CameraData::dipPreviousReady);
+	photoInput_->bufferReady.connect(d, &MT6833CameraData::photoInputReady);
+	photoOutput_->bufferReady.connect(d, &MT6833CameraData::dipOutputReady);
+	photoParams_->bufferReady.connect(d, &MT6833CameraData::photoParamsReady);
 
-	std::set<Stream *> streams{ &d->yuvStream_, &d->rawStream_ };
+	std::set<Stream *> streams{ &d->yuvStream_, &d->rawStream_, &d->photoStream_ };
 	const std::string &id = d->sensor_->id();
 	registerCamera(Camera::create(std::move(data), id, streams));
 
@@ -1057,6 +1318,10 @@ bool PipelineHandlerMT6833::match(DeviceEnumerator *enumerator)
 	dipMatch.add("mtk-dip input");
 	dipMatch.add("mtk-dip output");
 	dipMatch.add("mtk-dip params");
+	dipMatch.add("mtk-dip previous");
+	dipMatch.add("mtk-dip photo input");
+	dipMatch.add("mtk-dip photo output");
+	dipMatch.add("mtk-dip photo params");
 
 	rawMedia_ = acquireMediaDevice(enumerator, rawMatch);
 	if (!rawMedia_)
@@ -1080,9 +1345,15 @@ bool PipelineHandlerMT6833::match(DeviceEnumerator *enumerator)
 	dipInput_ = V4L2VideoDevice::fromEntityName(dipMedia_.get(), "mtk-dip input");
 	dipOutput_ = V4L2VideoDevice::fromEntityName(dipMedia_.get(), "mtk-dip output");
 	dipParams_ = V4L2VideoDevice::fromEntityName(dipMedia_.get(), "mtk-dip params");
+	dipPrevious_ = V4L2VideoDevice::fromEntityName(dipMedia_.get(), "mtk-dip previous");
+	photoInput_ = V4L2VideoDevice::fromEntityName(dipMedia_.get(), "mtk-dip photo input");
+	photoOutput_ = V4L2VideoDevice::fromEntityName(dipMedia_.get(), "mtk-dip photo output");
+	photoParams_ = V4L2VideoDevice::fromEntityName(dipMedia_.get(), "mtk-dip photo params");
 	for (V4L2VideoDevice *device : { full_.get(), scaled_.get(), stats_.get(),
 					 rawParams_.get(), dipInput_.get(),
-					 dipOutput_.get(), dipParams_.get() }) {
+					 dipOutput_.get(), dipParams_.get(),
+					 dipPrevious_.get(), photoInput_.get(),
+					 photoOutput_.get(), photoParams_.get() }) {
 		if (!device || device->open())
 			return false;
 	}

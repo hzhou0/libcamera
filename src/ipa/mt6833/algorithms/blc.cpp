@@ -43,16 +43,19 @@ void BlackLevelCorrection::prepare([[maybe_unused]] IPAContext &context,
 				   [[maybe_unused]] IPAFrameContext &frameContext,
 				   Params *params)
 {
-	if (frame > 0)
-		return;
+	auto fill = [&](auto config) {
+		config.setEnabled(true);
 
-	auto config = params->raw.block<RawBlock::Blc>();
-	config.setEnabled(true);
+		config->r = level_;
+		config->gr = level_;
+		config->gb = level_;
+		config->b = level_;
+	};
 
-	config->r = level_;
-	config->gr = level_;
-	config->gb = level_;
-	config->b = level_;
+	if (frame == 0)
+		fill(params->raw.block<RawBlock::Blc>());
+	if (params->photo)
+		fill(params->photo->block<DipBlock::Blc>());
 }
 
 /**

@@ -52,16 +52,19 @@ void Ccm::prepare(IPAContext &context, const uint32_t frame,
 		ccm_.prepare(context.activeState.ccm, frameContext.ccm, frame,
 			     frameContext.awb.colourTemperature);
 
-	auto config = params->dip.block<DipBlock::Ccm>();
-	config.setEnabled(true);
+	params->forEachDip([&](DipParams &dip) {
+		auto config = dip.block<DipBlock::Ccm>();
+		config.setEnabled(true);
 
-	for (unsigned int i = 0; i < 3; i++) {
-		for (unsigned int j = 0; j < 3; j++) {
-			/* The driver wants the sign in all 16 bits. */
-			Q<4, 9> coef(frameContext.ccm.ccm[i][j]);
-			config->coef[i][j] = static_cast<int16_t>(coef.quantized() << 3) >> 3;
+		for (unsigned int i = 0; i < 3; i++) {
+			for (unsigned int j = 0; j < 3; j++) {
+				/* The driver wants the sign in all 16 bits. */
+				Q<4, 9> coef(frameContext.ccm.ccm[i][j]);
+				config->coef[i][j] =
+					static_cast<int16_t>(coef.quantized() << 3) >> 3;
+			}
 		}
-	}
+	});
 }
 
 /**

@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <optional>
 #include <stdint.h>
 
 #include <linux/media/mediatek/mt6833-isp.h>
@@ -23,8 +24,15 @@ enum class RawBlock : uint16_t {
 };
 
 enum class DipBlock : uint16_t {
+	Dm,
 	Ccm,
 	Ggm,
+	Ynr,
+	Ee,
+	Cnr,
+	Nr3d,
+	Blc,
+	Wb,
 };
 
 namespace details {
@@ -42,8 +50,15 @@ struct block_type<stage::id> {							\
 
 MT6833_DEFINE_BLOCK_TYPE(RawBlock, Blc, raw_params_blc, RAW_PARAMS_BLC);
 MT6833_DEFINE_BLOCK_TYPE(RawBlock, Wb, raw_params_wb, RAW_PARAMS_WB);
+MT6833_DEFINE_BLOCK_TYPE(DipBlock, Dm, dip_params_dm, DIP_PARAMS_DM);
 MT6833_DEFINE_BLOCK_TYPE(DipBlock, Ccm, dip_params_ccm, DIP_PARAMS_CCM);
 MT6833_DEFINE_BLOCK_TYPE(DipBlock, Ggm, dip_params_ggm, DIP_PARAMS_GGM);
+MT6833_DEFINE_BLOCK_TYPE(DipBlock, Ynr, dip_params_ynr, DIP_PARAMS_YNR);
+MT6833_DEFINE_BLOCK_TYPE(DipBlock, Ee, dip_params_ee, DIP_PARAMS_EE);
+MT6833_DEFINE_BLOCK_TYPE(DipBlock, Cnr, dip_params_cnr, DIP_PARAMS_CNR);
+MT6833_DEFINE_BLOCK_TYPE(DipBlock, Nr3d, dip_params_nr3d, DIP_PARAMS_NR3D);
+MT6833_DEFINE_BLOCK_TYPE(DipBlock, Blc, raw_params_blc, DIP_PARAMS_BLC);
+MT6833_DEFINE_BLOCK_TYPE(DipBlock, Wb, raw_params_wb, DIP_PARAMS_WB);
 
 template<typename T>
 struct param_traits {
@@ -66,8 +81,19 @@ struct Params {
 	{
 	}
 
+	/* The settings that the preview and the photo have in common */
+	template<typename Func>
+	void forEachDip(Func func)
+	{
+		func(dip);
+		if (photo)
+			func(*photo);
+	}
+
 	RawParams raw;
 	DipParams dip;
+	/* Only for frames with a photo. It starts from the uncorrected raw picture. */
+	std::optional<DipParams> photo;
 };
 
 } /* namespace ipa::mt6833 */

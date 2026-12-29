@@ -57,7 +57,8 @@ public:
 	void unmapBuffers(const std::vector<unsigned int> &ids) override;
 	void queueRequest(const uint32_t frame, const ControlList &controls) override;
 	void computeParams(const uint32_t frame, const uint32_t rawBufferId,
-			   const uint32_t dipBufferId) override;
+			   const uint32_t dipBufferId, const uint32_t photoBufferId,
+			   const bool havePrevious) override;
 	void processStats(const uint32_t frame, const uint32_t bufferId,
 			  const ControlList &sensorControls) override;
 
@@ -127,6 +128,9 @@ int IPAMT6833::init(const IPASettings &settings, const IPAConfigInfo &configInfo
 
 int IPAMT6833::start()
 {
+	if (context_.activeState.af.position)
+		setLensPosition.emit(*context_.activeState.af.position);
+
 	return 0;
 }
 
@@ -195,16 +199,25 @@ void IPAMT6833::queueRequest(const uint32_t frame, const ControlList &controls)
 }
 
 void IPAMT6833::computeParams(const uint32_t frame, const uint32_t rawBufferId,
-			      const uint32_t dipBufferId)
+			      const uint32_t dipBufferId, const uint32_t photoBufferId,
+			      const bool havePrevious)
 {
 	IPAFrameContext &frameContext = context_.frameContexts.get(frame);
+	frameContext.dip.havePrevious = havePrevious;
+	frameContext.dip.usesPrevious = false;
+
 	Params params(buffers_.at(rawBufferId).planes()[0],
 		      buffers_.at(dipBufferId).planes()[0]);
+	if (photoBufferId)
+		params.photo.emplace(buffers_.at(photoBufferId).planes()[0],
+				     V4L2_ISP_PARAMS_VERSION_V1);
 
 	for (const auto &algo : algorithms())
 		algo->prepare(context_, frame, frameContext, &params);
 
-	paramsComputed.emit(frame, params.raw.bytesused(), params.dip.bytesused());
+	paramsComputed.emit(frame, params.raw.bytesused(), params.dip.bytesused(),
+			    params.photo ? params.photo->bytesused() : 0,
+			    frameContext.dip.usesPrevious);
 }
 
 void IPAMT6833::processStats(const uint32_t frame, const uint32_t bufferId,

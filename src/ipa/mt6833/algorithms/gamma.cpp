@@ -57,15 +57,19 @@ void Gamma::prepare([[maybe_unused]] IPAContext &context,
 		    [[maybe_unused]] const uint32_t frame,
 		    IPAFrameContext &frameContext, Params *params)
 {
-	if (!frameContext.gamma.update)
-		return;
+	auto fill = [&](DipParams &dip) {
+		auto config = dip.block<DipBlock::Ggm>();
+		config.setEnabled(true);
 
-	auto config = params->dip.block<DipBlock::Ggm>();
-	config.setEnabled(true);
+		gamma_.prepare(frameContext.gamma, std::span{ config->r });
+		std::copy(std::begin(config->r), std::end(config->r), config->g);
+		std::copy(std::begin(config->r), std::end(config->r), config->b);
+	};
 
-	gamma_.prepare(frameContext.gamma, std::span{ config->r });
-	std::copy(std::begin(config->r), std::end(config->r), config->g);
-	std::copy(std::begin(config->r), std::end(config->r), config->b);
+	if (frameContext.gamma.update)
+		fill(params->dip);
+	if (params->photo)
+		fill(*params->photo);
 }
 
 /**
