@@ -20,6 +20,7 @@ namespace ipa::mt6833 {
 
 enum class RawBlock : uint16_t {
 	Blc,
+	Lsc,
 	Wb,
 };
 
@@ -32,6 +33,7 @@ enum class DipBlock : uint16_t {
 	Cnr,
 	Nr3d,
 	Blc,
+	Lsc,
 	Wb,
 };
 
@@ -49,6 +51,7 @@ struct block_type<stage::id> {							\
 }
 
 MT6833_DEFINE_BLOCK_TYPE(RawBlock, Blc, raw_params_blc, RAW_PARAMS_BLC);
+MT6833_DEFINE_BLOCK_TYPE(RawBlock, Lsc, raw_params_lsc, RAW_PARAMS_LSC);
 MT6833_DEFINE_BLOCK_TYPE(RawBlock, Wb, raw_params_wb, RAW_PARAMS_WB);
 MT6833_DEFINE_BLOCK_TYPE(DipBlock, Dm, dip_params_dm, DIP_PARAMS_DM);
 MT6833_DEFINE_BLOCK_TYPE(DipBlock, Ccm, dip_params_ccm, DIP_PARAMS_CCM);
@@ -58,6 +61,7 @@ MT6833_DEFINE_BLOCK_TYPE(DipBlock, Ee, dip_params_ee, DIP_PARAMS_EE);
 MT6833_DEFINE_BLOCK_TYPE(DipBlock, Cnr, dip_params_cnr, DIP_PARAMS_CNR);
 MT6833_DEFINE_BLOCK_TYPE(DipBlock, Nr3d, dip_params_nr3d, DIP_PARAMS_NR3D);
 MT6833_DEFINE_BLOCK_TYPE(DipBlock, Blc, raw_params_blc, DIP_PARAMS_BLC);
+MT6833_DEFINE_BLOCK_TYPE(DipBlock, Lsc, raw_params_lsc, DIP_PARAMS_LSC);
 MT6833_DEFINE_BLOCK_TYPE(DipBlock, Wb, raw_params_wb, DIP_PARAMS_WB);
 
 template<typename T>

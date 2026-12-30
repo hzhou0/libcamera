@@ -9,6 +9,8 @@
 
 #include <libipa/agc.h>
 
+#include "metering.h"
+
 #include "algorithm.h"
 
 namespace libcamera {
@@ -34,6 +36,7 @@ public:
 
 private:
 	AgcAlgorithm agc_;
+	Metering metering_;
 };
 
 } /* namespace ipa::mt6833::algorithms */

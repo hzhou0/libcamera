@@ -20,9 +20,9 @@
 #include <libipa/agc.h>
 #include <libipa/awb.h>
 #include <libipa/camera_sensor_helper.h>
-#include <libipa/ccm.h>
 #include <libipa/fc_queue.h>
 #include <libipa/gamma.h>
+#include <libipa/lsc.h>
 
 namespace libcamera {
 
@@ -40,20 +40,31 @@ struct IPAActiveState {
 	} af;
 	agc::ActiveState agc;
 	awb::ActiveState awb;
-	ccm::ActiveState ccm;
+	struct {
+		/* Set by the application */
+		std::optional<Matrix<float, 3, 3>> manual;
+	} ccm;
 	gamma::ActiveState gamma;
+	lsc::ActiveState lsc;
 };
 
 struct IPAFrameContext : public FrameContext {
 	agc::FrameContext agc;
 	awb::FrameContext awb;
-	ccm::FrameContext ccm;
+	struct {
+		std::optional<Matrix<float, 3, 3>> manual;
+		Matrix<float, 3, 3> ccm;
+	} ccm;
 	gamma::FrameContext gamma;
+	lsc::FrameContext lsc;
 
 	struct {
 		uint32_t exposure;
 		double gain;
 	} sensor;
+
+	/* The scene's brightness in stops */
+	double lv;
 
 	struct {
 		bool havePrevious;

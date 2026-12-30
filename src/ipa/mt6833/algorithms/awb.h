@@ -7,6 +7,9 @@
 
 #pragma once
 
+#include <optional>
+#include <utility>
+#include <vector>
 #include <libipa/awb.h>
 #include <libipa/fixedpoint.h>
 
@@ -34,7 +37,23 @@ public:
 		     ControlList &metadata) override;
 
 private:
+	struct Light {
+		double left;
+		double right;
+		double bottom;
+		double top;
+		/* By brightness, one for each stop */
+		std::vector<double> weights;
+	};
+
+	std::optional<RGB<double>> calculateGains(const mt6833_raw_stats *stats,
+						  unsigned int windowPixels, double lv) const;
+	unsigned int estimateColourTemperature(const RGB<double> &gains) const;
+
 	AwbAlgorithm<UQ<4, 9>> awb_;
+	/* Red gain and colour temperature of known lights, by rising red gain */
+	std::vector<std::pair<double, double>> temperatures_;
+	std::vector<Light> lights_;
 };
 
 } /* namespace ipa::mt6833::algorithms */

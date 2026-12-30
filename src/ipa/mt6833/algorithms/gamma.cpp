@@ -9,11 +9,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <span>
+
+#include <libcamera/base/log.h>
 
 namespace libcamera {
 
 namespace ipa::mt6833::algorithms {
+
+LOG_DEFINE_CATEGORY(MT6833Gamma)
 
 /**
  * \copydoc libcamera::ipa::Algorithm::init
@@ -27,7 +32,23 @@ int Gamma::init(IPAContext &context, const ValueNode &tuningData)
 	std::fill_n(segments.begin() + 64, 32, 4);
 	std::fill(segments.begin() + 96, segments.end(), 8);
 
-	return gamma_.init(context.ctrlMap, tuningData, segments);
+	int ret = gamma_.init(context.ctrlMap, tuningData, segments);
+	if (ret)
+		return ret;
+
+	defaultGamma_ = context.ctrlMap.at(&controls::Gamma).def().get<float>();
+
+	auto curve = tuningData["curve"].get<std::vector<uint16_t>>();
+	if (!curve)
+		return 0;
+	if (curve->size() != MT6833_DIP_GGM_POINTS) {
+		LOG(MT6833Gamma, Error) << "Wrong number of points in the curve";
+		return -EINVAL;
+	}
+	for (uint16_t value : *curve)
+		curve_.push_back(value / 1023.0);
+
+	return 0;
 }
 
 /**
@@ -61,7 +82,15 @@ void Gamma::prepare([[maybe_unused]] IPAContext &context,
 		auto config = dip.block<DipBlock::Ggm>();
 		config.setEnabled(true);
 
-		gamma_.prepare(frameContext.gamma, std::span{ config->r });
+		if (curve_.empty()) {
+			gamma_.prepare(frameContext.gamma, std::span{ config->r });
+		} else {
+			double exponent = defaultGamma_ / frameContext.gamma.gamma;
+			std::transform(curve_.begin(), curve_.end(), config->r,
+				       [&](double value) {
+					       return std::lround(std::pow(value, exponent) * 1023);
+				       });
+		}
 		std::copy(std::begin(config->r), std::end(config->r), config->g);
 		std::copy(std::begin(config->r), std::end(config->r), config->b);
 	};

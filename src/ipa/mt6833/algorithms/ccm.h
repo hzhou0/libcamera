@@ -7,8 +7,10 @@
 
 #pragma once
 
-#include <libipa/ccm.h>
-#include <libipa/fixedpoint.h>
+#include <vector>
+
+#include <libcamera/internal/matrix.h>
+#include <libcamera/internal/vector.h>
 
 #include "algorithm.h"
 
@@ -34,7 +36,16 @@ public:
 		     ControlList &metadata) override;
 
 private:
-	CcmAlgorithm<Q<4, 9>> ccm_;
+	struct Light {
+		/* White balance gains of red and blue */
+		Vector<double, 2> gains;
+		Matrix<float, 3, 3> ccm;
+	};
+
+	Matrix<float, 3, 3> matrixForGains(const RGB<double> &gains) const;
+
+	/* By rising red gain */
+	std::vector<Light> lights_;
 };
 
 } /* namespace ipa::mt6833::algorithms */

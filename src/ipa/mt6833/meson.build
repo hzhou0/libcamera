@@ -6,6 +6,7 @@ subdir('data')
 ipa_name = 'ipa_mt6833'
 
 mt6833_ipa_sources = files([
+    'metering.cpp',
     'mt6833.cpp',
 ])
 

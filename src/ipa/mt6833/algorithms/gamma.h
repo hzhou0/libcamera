@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <vector>
 #include <libipa/fixedpoint.h>
 #include <libipa/gamma.h>
 
@@ -35,6 +36,9 @@ public:
 
 private:
 	GammaAlgorithm<MT6833_DIP_GGM_POINTS, UQ<0, 10>> gamma_;
+	/* The camera's own curve, from 0.0 to 1.0, used at the default gamma */
+	std::vector<double> curve_;
+	double defaultGamma_;
 };
 
 } /* namespace ipa::mt6833::algorithms */
