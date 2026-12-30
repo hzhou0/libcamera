@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <map>
+#include <optional>
 #include <string.h>
 #include <vector>
 
@@ -29,6 +30,7 @@
 
 #include "ipa_context.h"
 #include "module.h"
+#include "phase.h"
 
 namespace libcamera {
 
@@ -48,7 +50,7 @@ public:
 	IPAMT6833();
 
 	int init(const IPASettings &settings, const IPAConfigInfo &configInfo,
-		 ControlInfoMap *ipaControls) override;
+		 const std::vector<uint8_t> &moduleData, ControlInfoMap *ipaControls) override;
 	int start() override;
 	void stop() override;
 	int configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaControls,
@@ -59,6 +61,7 @@ public:
 	void computeParams(const uint32_t frame, const uint32_t rawBufferId,
 			   const uint32_t dipBufferId, const uint32_t photoBufferId,
 			   const bool havePrevious) override;
+	void processPhase(const uint32_t bufferId) override;
 	void processStats(const uint32_t frame, const uint32_t bufferId,
 			  const ControlList &sensorControls) override;
 
@@ -71,6 +74,9 @@ private:
 	std::map<unsigned int, MappedFrameBuffer> buffers_;
 
 	struct IPAContext context_;
+
+	/* Where the lens was last sent */
+	std::optional<uint32_t> lensPosition_;
 };
 
 IPAMT6833::IPAMT6833()
@@ -84,7 +90,7 @@ std::string IPAMT6833::logPrefix() const
 }
 
 int IPAMT6833::init(const IPASettings &settings, const IPAConfigInfo &configInfo,
-		    ControlInfoMap *ipaControls)
+		    const std::vector<uint8_t> &moduleData, ControlInfoMap *ipaControls)
 {
 	context_.sensorInfo = configInfo.sensorInfo;
 	context_.sensorControls = configInfo.sensorControls;
@@ -96,6 +102,8 @@ int IPAMT6833::init(const IPASettings &settings, const IPAConfigInfo &configInfo
 			<< settings.sensorModel;
 		return -ENODEV;
 	}
+
+	context_.module.parse(settings.sensorModel, moduleData);
 
 	File file(settings.configurationFile);
 	if (!file.open(File::OpenModeFlag::ReadOnly)) {
@@ -128,8 +136,9 @@ int IPAMT6833::init(const IPASettings &settings, const IPAConfigInfo &configInfo
 
 int IPAMT6833::start()
 {
-	if (context_.activeState.af.position)
-		setLensPosition.emit(*context_.activeState.af.position);
+	lensPosition_ = context_.activeState.af.position;
+	if (lensPosition_)
+		setLensPosition.emit(*lensPosition_);
 
 	return 0;
 }
@@ -220,6 +229,16 @@ void IPAMT6833::computeParams(const uint32_t frame, const uint32_t rawBufferId,
 			    frameContext.dip.usesPrevious);
 }
 
+void IPAMT6833::processPhase(const uint32_t bufferId)
+{
+	PhaseRegions regions;
+
+	if (measurePhase(buffers_.at(bufferId).planes()[0], regions))
+		context_.activeState.af.phase = regions;
+
+	phaseProcessed.emit(bufferId);
+}
+
 void IPAMT6833::processStats(const uint32_t frame, const uint32_t bufferId,
 			     const ControlList &sensorControls)
 {
@@ -242,6 +261,12 @@ void IPAMT6833::processStats(const uint32_t frame, const uint32_t bufferId,
 	setSensorControls.emit(exposureControls(
 		agc.autoExposureEnabled ? automatic.exposure : agc.exposure,
 		agc.autoGainEnabled ? automatic.gain : agc.gain));
+
+	const std::optional<uint32_t> &position = context_.activeState.af.position;
+	if (position && position != lensPosition_) {
+		lensPosition_ = position;
+		setLensPosition.emit(*position);
+	}
 
 	metadataReady.emit(frame, metadata);
 }

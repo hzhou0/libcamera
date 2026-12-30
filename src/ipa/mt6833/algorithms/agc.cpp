@@ -103,7 +103,7 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	const Metering::Result metering =
 		metering_.measure(stats, context.configuration.windowPixels,
 				  exposureTime.get<std::ratio<1>>() * frameContext.sensor.gain,
-				  frameContext.awb.gains);
+				  frameContext.awb.gains * context.module.colourGains);
 	AgcTraits traits(metering.gain);
 
 	frameContext.lv = metering.lv;

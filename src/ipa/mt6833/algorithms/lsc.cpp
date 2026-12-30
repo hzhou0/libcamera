@@ -5,8 +5,12 @@
 
 #include "lsc.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <vector>
+
+#include <libcamera/base/log.h>
 
 #include <libcamera/property_ids.h>
 
@@ -18,13 +22,16 @@ namespace libcamera {
 
 namespace ipa::mt6833::algorithms {
 
+LOG_DEFINE_CATEGORY(MT6833Lsc)
+
 /**
  * \class LensShadingCorrection
  * \brief Lens shading correction
  *
  * The tuning file has the gains at the corners of the hardware's cells, for a few
  * colour temperatures. The sensor always sends its full picture, so they need not
- * be adapted to a crop.
+ * be adapted to a crop. If the module's memory chip has a table, all are corrected
+ * by its relation to the table of the module that the tuning was made with.
  */
 
 namespace {
@@ -41,6 +48,9 @@ enum Term {
 	Y = 10,
 	One = 11,
 };
+
+/* The largest gain that a cell can start with */
+constexpr double kMaxGain = 0x7fff;
 
 uint16_t signMagnitude(int value)
 {
@@ -74,11 +84,70 @@ void fillCells(const std::vector<uint16_t> &gains, unsigned int colour,
  */
 int LensShadingCorrection::init(IPAContext &context, const ValueNode &tuningData)
 {
+	if (context.module.shading) {
+		int ret = initModule(*context.module.shading, tuningData["reference"]);
+		if (ret)
+			return ret;
+	}
+
 	return lsc_.init(tuningData, context.ctrlMap,
 			 { .keys = { "r", "gr", "gb", "b" },
 			   .numHSamples = kNumPoints,
 			   .numVSamples = kNumPoints,
 			   .sensorSize = {} });
+}
+
+int LensShadingCorrection::initModule(const ModuleData::Shading &shading,
+				      const ValueNode &reference)
+{
+	constexpr unsigned int kPoints = ModuleData::kShadingPoints;
+	/* In the order of the module's table */
+	static const std::array<std::string, 4> kColours{ "b", "gb", "gr", "r" };
+
+	for (unsigned int c = 0; c < kColours.size(); c++) {
+		auto gains = reference[kColours[c]].get<std::vector<uint16_t>>();
+		if (!gains || gains->size() != shading.size() ||
+		    std::find(gains->begin(), gains->end(), 0) != gains->end()) {
+			LOG(MT6833Lsc, Error) << "Invalid reference in the tuning file";
+			return -EINVAL;
+		}
+
+		auto ratio = [&](unsigned int row, unsigned int col) {
+			unsigned int i = row * kPoints + col;
+			return static_cast<double>(shading[i][c]) / (*gains)[i];
+		};
+
+		std::vector<double> &module = module_[kColours[c]];
+		for (unsigned int i = 0; i < kNumPoints * kNumPoints; i++) {
+			constexpr double kScale = (kPoints - 1.0) / (kNumPoints - 1.0);
+			double y = i / kNumPoints * kScale;
+			double x = i % kNumPoints * kScale;
+			unsigned int row = std::min<unsigned int>(y, kPoints - 2);
+			unsigned int col = std::min<unsigned int>(x, kPoints - 2);
+
+			module.push_back(std::lerp(
+				std::lerp(ratio(row, col), ratio(row, col + 1), x - col),
+				std::lerp(ratio(row + 1, col), ratio(row + 1, col + 1), x - col),
+				y - row));
+		}
+	}
+
+	return 0;
+}
+
+std::vector<uint16_t> LensShadingCorrection::correct(const std::string &colour,
+						     const std::vector<uint16_t> &gains) const
+{
+	const auto module = module_.find(colour);
+	if (module == module_.end())
+		return gains;
+
+	std::vector<uint16_t> corrected;
+	corrected.reserve(gains.size());
+	for (unsigned int i = 0; i < gains.size(); i++)
+		corrected.push_back(std::min(gains[i] * module->second[i], kMaxGain));
+
+	return corrected;
 }
 
 /**
@@ -138,7 +207,8 @@ void LensShadingCorrection::prepare([[maybe_unused]] IPAContext &context,
 
 		const auto &components = lsc_.interpolateComponents(ct);
 		for (unsigned int c = 0; c < colours_.size(); c++)
-			fillCells(components.at(colours_[c]), c, config->cells);
+			fillCells(correct(colours_[c], components.at(colours_[c])), c,
+				  config->cells);
 	};
 
 	/* A photo starts from the uncorrected raw picture. */

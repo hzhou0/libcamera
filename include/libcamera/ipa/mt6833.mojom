@@ -10,7 +10,8 @@ struct IPAConfigInfo {
 };
 
 interface IPAMT6833Interface {
-	init(libcamera.IPASettings settings, IPAConfigInfo configInfo)
+	init(libcamera.IPASettings settings, IPAConfigInfo configInfo,
+	     array<uint8> moduleData)
 		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
 	start() => (int32 ret);
 	stop();
@@ -25,6 +26,7 @@ interface IPAMT6833Interface {
 	[async] queueRequest(uint32 frame, libcamera.ControlList controls);
 	[async] computeParams(uint32 frame, uint32 rawBufferId, uint32 dipBufferId,
 			      uint32 photoBufferId, bool havePrevious);
+	[async] processPhase(uint32 bufferId);
 	[async] processStats(uint32 frame, uint32 bufferId,
 			     libcamera.ControlList sensorControls);
 };
@@ -32,6 +34,7 @@ interface IPAMT6833Interface {
 interface IPAMT6833EventInterface {
 	paramsComputed(uint32 frame, uint32 rawBytesUsed, uint32 dipBytesUsed,
 		       uint32 photoBytesUsed, bool usesPrevious);
+	phaseProcessed(uint32 bufferId);
 	metadataReady(uint32 frame, libcamera.ControlList metadata);
 	setSensorControls(libcamera.ControlList sensorControls);
 	setLensPosition(uint32 position);

@@ -24,6 +24,9 @@
 #include <libipa/gamma.h>
 #include <libipa/lsc.h>
 
+#include "module_data.h"
+#include "phase.h"
+
 namespace libcamera {
 
 namespace ipa::mt6833 {
@@ -37,6 +40,8 @@ struct IPASessionConfiguration {
 struct IPAActiveState {
 	struct {
 		std::optional<uint32_t> position;
+		/* Of the last frame, if the sensor has such pixels */
+		std::optional<PhaseRegions> phase;
 	} af;
 	agc::ActiveState agc;
 	awb::ActiveState awb;
@@ -81,6 +86,7 @@ struct IPAContext {
 	IPACameraSensorInfo sensorInfo;
 	ControlInfoMap sensorControls;
 	std::unique_ptr<CameraSensorHelper> camHelper;
+	ModuleData module;
 
 	IPASessionConfiguration configuration;
 	IPAActiveState activeState;

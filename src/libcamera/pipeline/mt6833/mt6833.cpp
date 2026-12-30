@@ -11,10 +11,12 @@
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <queue>
 #include <set>
+#include <string.h>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -24,6 +26,7 @@
 #include <linux/media/mediatek/mt6833-isp.h>
 #include <linux/v4l2-controls.h>
 
+#include <libcamera/base/file.h>
 #include <libcamera/base/log.h>
 #include <libcamera/base/utils.h>
 
@@ -50,6 +53,7 @@
 #include "libcamera/internal/media_device.h"
 #include "libcamera/internal/pipeline_handler.h"
 #include "libcamera/internal/request.h"
+#include "libcamera/internal/sysfs.h"
 #include "libcamera/internal/v4l2_subdevice.h"
 #include "libcamera/internal/v4l2_videodevice.h"
 
@@ -146,6 +150,7 @@ public:
 	void fullReady(FrameBuffer *buffer);
 	void scaledReady(FrameBuffer *buffer);
 	void statsReady(FrameBuffer *buffer);
+	void phaseReady(FrameBuffer *buffer);
 	void rawParamsReady(FrameBuffer *buffer);
 	void dipInputReady(FrameBuffer *buffer);
 	void dipOutputReady(FrameBuffer *buffer);
@@ -169,12 +174,14 @@ public:
 	bool photoActive_ = false;
 
 	bool running_ = false;
+	bool phaseStarted_ = false;
 	std::queue<Request *> pendingRequests_;
 	std::map<unsigned int, FrameInfo> frames_;
 	std::vector<FrameBuffer::Plane> lastOutput_;
 
 private:
 	int loadIPA();
+	std::vector<uint8_t> readModuleData() const;
 
 	std::unique_ptr<FrameBuffer> takePrevious(const FrameBuffer *output);
 	FrameInfo *findFrame(FrameBuffer *buffer, FrameBuffer *FrameInfo::*member);
@@ -183,6 +190,7 @@ private:
 	void paramsComputed(unsigned int frame, unsigned int rawBytesUsed,
 			    unsigned int dipBytesUsed, unsigned int photoBytesUsed,
 			    bool usesPrevious);
+	void phaseProcessed(unsigned int bufferId);
 	void metadataReady(unsigned int frame, const ControlList &metadata);
 	void setSensorControls(const ControlList &sensorControls);
 	void setLensPosition(unsigned int position);
@@ -237,6 +245,9 @@ public:
 	std::unique_ptr<V4L2VideoDevice> scaled_;
 	std::unique_ptr<V4L2VideoDevice> stats_;
 	std::unique_ptr<V4L2VideoDevice> rawParams_;
+	/* The sensor's pixels for phase detection, if there is a unit for them */
+	std::unique_ptr<V4L2VideoDevice> phase_;
+	Buffers phaseBuffers_;
 
 	/* The DIP */
 	std::unique_ptr<V4L2VideoDevice> dipInput_;
@@ -253,6 +264,8 @@ public:
 	std::queue<FrameBuffer *> freeDipParams_;
 	std::queue<FrameBuffer *> freeFull_;
 	std::queue<FrameBuffer *> freePhotoParams_;
+
+	void startPhase();
 
 private:
 	MT6833CameraData *cameraData(Camera *camera)
@@ -338,6 +351,7 @@ int MT6833CameraData::loadIPA()
 		return -ENOENT;
 
 	ipa_->paramsComputed.connect(this, &MT6833CameraData::paramsComputed);
+	ipa_->phaseProcessed.connect(this, &MT6833CameraData::phaseProcessed);
 	ipa_->metadataReady.connect(this, &MT6833CameraData::metadataReady);
 	ipa_->setSensorControls.connect(this, &MT6833CameraData::setSensorControls);
 	ipa_->setLensPosition.connect(this, &MT6833CameraData::setLensPosition);
@@ -357,11 +371,43 @@ int MT6833CameraData::loadIPA()
 
 	std::string tuningFile = ipa_->configurationFile(sensor_->model() + ".yaml",
 							 "uncalibrated.yaml");
-	ret = ipa_->init({ tuningFile, sensor_->model() }, configInfo, &ipaControls_);
+	ret = ipa_->init({ tuningFile, sensor_->model() }, configInfo, readModuleData(),
+			 &ipaControls_);
 	if (ret)
 		LOG(MT6833, Error) << "Failed to initialise the IPA";
 
 	return ret;
+}
+
+/*
+ * The module's memory chip supplies the sensor's driver with calibration, so that
+ * is where to find it.
+ */
+std::vector<uint8_t> MT6833CameraData::readModuleData() const
+{
+	namespace fs = std::filesystem;
+
+	const std::string device = sysfs::charDevPath(sensor_->device()->deviceNode()) + "/device";
+	std::error_code error;
+
+	for (const fs::directory_entry &entry : fs::directory_iterator(device, error)) {
+		if (entry.path().filename().string().find("supplier:nvmem-layout:"))
+			continue;
+
+		File file(entry.path() / "supplier" / ".." / "nvmem");
+		if (!file.open(File::OpenModeFlag::ReadOnly)) {
+			LOG(MT6833, Warning) << "Can't read the module's memory chip: "
+					     << strerror(-file.error());
+			continue;
+		}
+
+		std::vector<uint8_t> data(std::max<ssize_t>(file.size(), 0));
+		ssize_t size = file.read(data);
+		data.resize(std::max<ssize_t>(size, 0));
+		return data;
+	}
+
+	return {};
 }
 
 void MT6833CameraData::updateControls()
@@ -566,6 +612,11 @@ void MT6833CameraData::setLensPosition(unsigned int position)
 
 void MT6833CameraData::frameStart(uint32_t sequence)
 {
+	if (running_ && !phaseStarted_) {
+		phaseStarted_ = true;
+		pipe()->startPhase();
+	}
+
 	if (running_)
 		delayedCtrls_->applyControls(sequence);
 }
@@ -622,6 +673,25 @@ void MT6833CameraData::scaledReady(FrameBuffer *buffer)
 		handler->dipPrevious_->queueBuffer(info->previous.get());
 	handler->dipOutput_->queueBuffer(output);
 	handler->dipInput_->queueBuffer(buffer);
+}
+
+void MT6833CameraData::phaseReady(FrameBuffer *buffer)
+{
+	if (!running_ || buffer->metadata().status == FrameMetadata::FrameCancelled)
+		return;
+
+	ipa_->processPhase(buffer->cookie());
+}
+
+void MT6833CameraData::phaseProcessed(unsigned int bufferId)
+{
+	if (!running_)
+		return;
+
+	for (const auto &buffer : pipe()->phaseBuffers_) {
+		if (buffer->cookie() == bufferId)
+			pipe()->phase_->queueBuffer(buffer.get());
+	}
 }
 
 void MT6833CameraData::statsReady(FrameBuffer *buffer)
@@ -1099,6 +1169,16 @@ int PipelineHandlerMT6833::allocateBuffers(MT6833CameraData *data)
 		return ret;
 	data->ipa_->mapBuffers({ ipaBuffers_.begin() + numParams, ipaBuffers_.end() }, true);
 
+	if (phase_) {
+		std::size_t numBuffers = ipaBuffers_.size();
+		std::queue<FrameBuffer *> unused;
+		ret = allocate(phase_.get(), phaseBuffers_, unused, true);
+		if (ret)
+			return ret;
+		data->ipa_->mapBuffers({ ipaBuffers_.begin() + numBuffers, ipaBuffers_.end() },
+				       true);
+	}
+
 	if (data->rawActive_) {
 		ret = full_->importBuffers(data->rawStream_.configuration().bufferCount);
 		if (ret)
@@ -1156,13 +1236,27 @@ void PipelineHandlerMT6833::freeBuffers(MT6833CameraData *data)
 	dipParamsBuffers_.clear();
 	fullBuffers_.clear();
 	photoParamsBuffers_.clear();
+	phaseBuffers_.clear();
 
+	if (phase_)
+		phase_->releaseBuffers();
 	for (V4L2VideoDevice *device : { full_.get(), scaled_.get(), stats_.get(),
 					 rawParams_.get(), dipInput_.get(),
 					 dipOutput_.get(), dipParams_.get(),
 					 dipPrevious_.get(), photoInput_.get(),
 					 photoOutput_.get(), photoParams_.get() })
 		device->releaseBuffers();
+}
+
+/* Joins the raw unit's stream, so that has to run already. */
+void PipelineHandlerMT6833::startPhase()
+{
+	/* Not every sensor has these pixels, and all else works without. */
+	if (!phase_ || phase_->streamOn())
+		return;
+
+	for (const auto &buffer : phaseBuffers_)
+		phase_->queueBuffer(buffer.get());
 }
 
 int PipelineHandlerMT6833::startDevices(MT6833CameraData *data)
@@ -1190,6 +1284,8 @@ int PipelineHandlerMT6833::startDevices(MT6833CameraData *data)
 
 void PipelineHandlerMT6833::stopDevices()
 {
+	if (phase_)
+		phase_->streamOff();
 	for (V4L2VideoDevice *device : { stats_.get(), rawParams_.get(), full_.get(),
 					 scaled_.get(), dipInput_.get(), dipOutput_.get(),
 					 dipPrevious_.get(), dipParams_.get(),
@@ -1209,6 +1305,7 @@ int PipelineHandlerMT6833::start(Camera *camera, [[maybe_unused]] const ControlL
 	data->delayedCtrls_->reset();
 	data->lastOutput_.clear();
 	data->running_ = true;
+	data->phaseStarted_ = false;
 
 	ret = data->ipa_->start();
 	if (ret)
@@ -1288,6 +1385,8 @@ int PipelineHandlerMT6833::createCamera(MediaPad *sink)
 	full_->bufferReady.connect(d, &MT6833CameraData::fullReady);
 	scaled_->bufferReady.connect(d, &MT6833CameraData::scaledReady);
 	stats_->bufferReady.connect(d, &MT6833CameraData::statsReady);
+	if (phase_)
+		phase_->bufferReady.connect(d, &MT6833CameraData::phaseReady);
 	rawParams_->bufferReady.connect(d, &MT6833CameraData::rawParamsReady);
 	dipInput_->bufferReady.connect(d, &MT6833CameraData::dipInputReady);
 	dipOutput_->bufferReady.connect(d, &MT6833CameraData::dipOutputReady);
@@ -1357,6 +1456,10 @@ bool PipelineHandlerMT6833::match(DeviceEnumerator *enumerator)
 		if (!device || device->open())
 			return false;
 	}
+
+	phase_ = V4L2VideoDevice::fromEntityName(rawMedia_.get(), "mtk-camsv capture");
+	if (phase_ && phase_->open())
+		phase_.reset();
 
 	unsigned int cameras = 0;
 	for (MediaPad *pad : seninf_->entity()->pads()) {

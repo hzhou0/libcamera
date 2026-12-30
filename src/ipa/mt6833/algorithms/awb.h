@@ -47,6 +47,7 @@ private:
 	};
 
 	std::optional<RGB<double>> calculateGains(const mt6833_raw_stats *stats,
+						  const RGB<double> &colourGains,
 						  unsigned int windowPixels, double lv) const;
 	unsigned int estimateColourTemperature(const RGB<double> &gains) const;
 

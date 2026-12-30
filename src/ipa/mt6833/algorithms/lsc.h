@@ -6,7 +6,9 @@
 #pragma once
 
 #include <array>
+#include <map>
 #include <string>
+#include <vector>
 
 #include <libipa/fixedpoint.h>
 #include <libipa/lsc.h>
@@ -35,7 +37,13 @@ public:
 		     ControlList &metadata) override;
 
 private:
+	int initModule(const ModuleData::Shading &shading, const ValueNode &reference);
+	std::vector<uint16_t> correct(const std::string &colour,
+				      const std::vector<uint16_t> &gains) const;
+
 	LscAlgorithm<UQ<4, 12>> lsc_;
+	/* What the module needs more or less than the one used for tuning */
+	std::map<std::string, std::vector<double>> module_;
 	/* The names of the colours in the order in which the sensor sends them */
 	std::array<std::string, 4> colours_;
 	unsigned int colourTemperature_;

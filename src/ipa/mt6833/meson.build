@@ -7,7 +7,9 @@ ipa_name = 'ipa_mt6833'
 
 mt6833_ipa_sources = files([
     'metering.cpp',
+    'module_data.cpp',
     'mt6833.cpp',
+    'phase.cpp',
 ])
 
 mt6833_ipa_sources += mt6833_ipa_algorithms

@@ -157,6 +157,7 @@ int Awb::init(IPAContext &context, const ValueNode &tuningData)
 /**
  * \brief Find the gains for the lights in the picture
  * \param[in] stats The statistics
+ * \param[in] colourGains What brings the module's colours to the reference's
  * \param[in] windowPixels The number of red, or blue, pixels in a window
  * \param[in] lv The scene's brightness
  *
@@ -168,6 +169,7 @@ int Awb::init(IPAContext &context, const ValueNode &tuningData)
  * \return The gains, or nothing if there is too little to go by
  */
 std::optional<RGB<double>> Awb::calculateGains(const mt6833_raw_stats *stats,
+					       const RGB<double> &colourGains,
 					       unsigned int windowPixels, double lv) const
 {
 	std::vector<RGB<double>> sums(lights_.size(), RGB<double>{ 0.0 });
@@ -175,7 +177,8 @@ std::optional<RGB<double>> Awb::calculateGains(const mt6833_raw_stats *stats,
 
 	for (unsigned int row = 0; row < kBlocksV; row++) {
 		for (unsigned int col = 0; col < kBlocksH; col++) {
-			const RGB<double> means = blockMeans(stats, row, col, windowPixels);
+			const RGB<double> means =
+				blockMeans(stats, row, col, windowPixels) * colourGains;
 			if (means.r() <= 0.0 || means.g() <= 0.0 || means.b() <= 0.0)
 				continue;
 
@@ -262,7 +265,8 @@ void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 {
 	awb_.prepare(context.activeState.awb, frameContext.awb);
 
-	const RGB<double> &gains = frameContext.awb.gains;
+	/* All gains elsewhere are those for the module that the tuning was made with. */
+	const RGB<double> gains = frameContext.awb.gains * context.module.colourGains;
 	auto fill = [&](auto config) {
 		config.setEnabled(true);
 
@@ -288,7 +292,8 @@ void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 
 	/* The statistics are taken before the gains are applied. */
 	const RGB<double> gains =
-		calculateGains(stats, context.configuration.windowPixels, frameContext.lv)
+		calculateGains(stats, context.module.colourGains,
+			       context.configuration.windowPixels, frameContext.lv)
 			.value_or(automatic.gains);
 	MT6833AwbStats awbStats(RGB<double>{ 1.0 } / gains);
 
