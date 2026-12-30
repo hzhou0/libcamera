@@ -10,10 +10,12 @@
 
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include <linux/media/mediatek/mt6833-isp.h>
 
 #include <libcamera/controls.h>
+#include <libcamera/geometry.h>
 
 #include <libcamera/ipa/core_ipa_interface.h>
 
@@ -35,6 +37,9 @@ struct IPASessionConfiguration {
 	agc::Session agc;
 	/* Red, or blue, pixels in a window of the statistics */
 	unsigned int windowPixels;
+	/* The part of the sensor's picture for the preview, and its size */
+	Rectangle crop;
+	Size outputSize;
 };
 
 struct IPAActiveState {
@@ -51,6 +56,8 @@ struct IPAActiveState {
 	} ccm;
 	gamma::ActiveState gamma;
 	lsc::ActiveState lsc;
+	/* Of the last preview, one for each strip */
+	std::vector<mt6833_dip_stats> dipStats;
 };
 
 struct IPAFrameContext : public FrameContext {
@@ -71,9 +78,13 @@ struct IPAFrameContext : public FrameContext {
 	/* The scene's brightness in stops */
 	double lv;
 
+	/* Only valid while the statistics are processed */
+	const mt6833_tone_map *toneMap;
+
 	struct {
 		bool havePrevious;
 		bool usesPrevious;
+		bool usesToneMap;
 	} dip;
 };
 

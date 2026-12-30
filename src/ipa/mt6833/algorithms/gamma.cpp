@@ -20,6 +20,44 @@ namespace ipa::mt6833::algorithms {
 
 LOG_DEFINE_CATEGORY(MT6833Gamma)
 
+namespace {
+
+/* The inputs of the gamma's points on its 10-bit scale. The last one is the end. */
+constexpr auto kInputs = [] {
+	std::array<unsigned int, MT6833_DIP_GGM_POINTS + 1> inputs{};
+	for (unsigned int i = 1; i < inputs.size(); i++)
+		inputs[i] = inputs[i - 1] + (i <= 64 ? 2 : i <= 96 ? 4 : 8);
+	return inputs;
+}();
+
+/* The inverse has its points closer together in the bright parts. */
+void fillInverse(DipParams &dip, std::span<const uint16_t> curve)
+{
+	auto config = dip.block<DipBlock::Iggm>();
+	config.setEnabled(true);
+
+	unsigned int value = 0, segment = 0;
+	for (unsigned int i = 0; i < MT6833_DIP_GGM_POINTS; i++) {
+		auto end = [&](unsigned int point) -> unsigned int {
+			return point < curve.size() ? curve[point] : 1023;
+		};
+		while (segment < curve.size() - 1 && end(segment + 1) < value)
+			segment++;
+
+		double start = curve[segment], width = end(segment + 1) - start;
+		double share = width > 0.0 ? std::clamp((value - start) / width, 0.0, 1.0) : 0.0;
+		double input = kInputs[segment] +
+			       share * (kInputs[segment + 1] - kInputs[segment]);
+
+		config->r[i] = std::min(std::lround(input * 4), 4095L);
+		config->g[i] = config->r[i];
+		config->b[i] = config->r[i];
+		value += i < 96 ? 8 : i < 128 ? 4 : 2;
+	}
+}
+
+} /* namespace */
+
 /**
  * \copydoc libcamera::ipa::Algorithm::init
  */
@@ -93,6 +131,14 @@ void Gamma::prepare([[maybe_unused]] IPAContext &context,
 		}
 		std::copy(std::begin(config->r), std::end(config->r), config->g);
 		std::copy(std::begin(config->r), std::end(config->r), config->b);
+
+		/* The tone curves work on linear values in between. */
+		fillInverse(dip, config->r);
+		auto second = dip.block<DipBlock::Ggm3>();
+		second.setEnabled(true);
+		std::copy(std::begin(config->r), std::end(config->r), second->r);
+		std::copy(std::begin(config->r), std::end(config->r), second->g);
+		std::copy(std::begin(config->r), std::end(config->r), second->b);
 	};
 
 	if (frameContext.gamma.update)

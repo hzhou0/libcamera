@@ -42,7 +42,7 @@ namespace ipa::mt6833 {
 static constexpr uint32_t kMaxFrameContexts = 16;
 
 /* Wider pictures get halved before the statistics */
-static constexpr unsigned int kMaxWholeWidth = 3264;
+static constexpr unsigned int kMaxWholeWidth = 3280;
 
 class IPAMT6833 : public IPAMT6833Interface, public Module
 {
@@ -62,7 +62,9 @@ public:
 			   const uint32_t dipBufferId, const uint32_t photoBufferId,
 			   const bool havePrevious) override;
 	void processPhase(const uint32_t bufferId) override;
+	void processDipStats(const uint32_t bufferId, const uint32_t bytesUsed) override;
 	void processStats(const uint32_t frame, const uint32_t bufferId,
+			  const uint32_t toneMapBufferId,
 			  const ControlList &sensorControls) override;
 
 protected:
@@ -166,6 +168,8 @@ int IPAMT6833::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCon
 			   size.height / MT6833_RAW_WINDOWS_V)
 			      .alignedDownTo(4, 2);
 	context_.configuration.windowPixels = window.width * window.height / 4;
+	context_.configuration.crop = configInfo.crop;
+	context_.configuration.outputSize = configInfo.outputSize;
 
 	for (const auto &algo : algorithms()) {
 		int ret = algo->configure(context_, context_.sensorInfo);
@@ -214,6 +218,7 @@ void IPAMT6833::computeParams(const uint32_t frame, const uint32_t rawBufferId,
 	IPAFrameContext &frameContext = context_.frameContexts.get(frame);
 	frameContext.dip.havePrevious = havePrevious;
 	frameContext.dip.usesPrevious = false;
+	frameContext.dip.usesToneMap = false;
 
 	Params params(buffers_.at(rawBufferId).planes()[0],
 		      buffers_.at(dipBufferId).planes()[0]);
@@ -226,7 +231,7 @@ void IPAMT6833::computeParams(const uint32_t frame, const uint32_t rawBufferId,
 
 	paramsComputed.emit(frame, params.raw.bytesused(), params.dip.bytesused(),
 			    params.photo ? params.photo->bytesused() : 0,
-			    frameContext.dip.usesPrevious);
+			    frameContext.dip.usesPrevious, frameContext.dip.usesToneMap);
 }
 
 void IPAMT6833::processPhase(const uint32_t bufferId)
@@ -239,12 +244,26 @@ void IPAMT6833::processPhase(const uint32_t bufferId)
 	phaseProcessed.emit(bufferId);
 }
 
+void IPAMT6833::processDipStats(const uint32_t bufferId, const uint32_t bytesUsed)
+{
+	const mt6833_dip_stats *stats =
+		reinterpret_cast<const mt6833_dip_stats *>(buffers_.at(bufferId).planes()[0].data());
+
+	context_.activeState.dipStats.assign(stats, stats + bytesUsed / sizeof(*stats));
+}
+
 void IPAMT6833::processStats(const uint32_t frame, const uint32_t bufferId,
+			     const uint32_t toneMapBufferId,
 			     const ControlList &sensorControls)
 {
 	IPAFrameContext &frameContext = context_.frameContexts.get(frame);
 	const mt6833_raw_stats *stats =
 		reinterpret_cast<const mt6833_raw_stats *>(buffers_.at(bufferId).planes()[0].data());
+
+	frameContext.toneMap = nullptr;
+	if (toneMapBufferId)
+		frameContext.toneMap = reinterpret_cast<const mt6833_tone_map *>(
+			buffers_.at(toneMapBufferId).planes()[0].data());
 
 	std::tie(frameContext.sensor.exposure, frameContext.sensor.gain) =
 		agc::extractControls(sensorControls, context_.camHelper.get());
@@ -253,6 +272,7 @@ void IPAMT6833::processStats(const uint32_t frame, const uint32_t bufferId,
 
 	for (const auto &algo : algorithms())
 		algo->process(context_, frame, frameContext, stats, metadata);
+	frameContext.toneMap = nullptr;
 
 	/* The frame context's automatic values are older than the pipeline is deep. */
 	const agc::FrameContext &agc = frameContext.agc;

@@ -10,6 +10,7 @@ mt6833_ipa_sources = files([
     'module_data.cpp',
     'mt6833.cpp',
     'phase.cpp',
+    'tone_curves.cpp',
 ])
 
 mt6833_ipa_sources += mt6833_ipa_algorithms

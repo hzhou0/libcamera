@@ -7,6 +7,8 @@ import "include/libcamera/ipa/core.mojom";
 struct IPAConfigInfo {
 	libcamera.IPACameraSensorInfo sensorInfo;
 	libcamera.ControlInfoMap sensorControls;
+	libcamera.Rectangle crop;
+	libcamera.Size outputSize;
 };
 
 interface IPAMT6833Interface {
@@ -27,13 +29,14 @@ interface IPAMT6833Interface {
 	[async] computeParams(uint32 frame, uint32 rawBufferId, uint32 dipBufferId,
 			      uint32 photoBufferId, bool havePrevious);
 	[async] processPhase(uint32 bufferId);
-	[async] processStats(uint32 frame, uint32 bufferId,
+	[async] processDipStats(uint32 bufferId, uint32 bytesUsed);
+	[async] processStats(uint32 frame, uint32 bufferId, uint32 toneMapBufferId,
 			     libcamera.ControlList sensorControls);
 };
 
 interface IPAMT6833EventInterface {
 	paramsComputed(uint32 frame, uint32 rawBytesUsed, uint32 dipBytesUsed,
-		       uint32 photoBytesUsed, bool usesPrevious);
+		       uint32 photoBytesUsed, bool usesPrevious, bool usesToneMap);
 	phaseProcessed(uint32 bufferId);
 	metadataReady(uint32 frame, libcamera.ControlList metadata);
 	setSensorControls(libcamera.ControlList sensorControls);

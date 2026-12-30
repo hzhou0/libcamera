@@ -9,4 +9,5 @@ mt6833_ipa_algorithms = files([
     'filters.cpp',
     'gamma.cpp',
     'lsc.cpp',
+    'tone.cpp',
 ])

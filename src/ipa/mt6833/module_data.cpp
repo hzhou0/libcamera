@@ -23,8 +23,8 @@ namespace ipa::mt6833 {
 namespace {
 
 /*
- * The layout of the OV48B module. A block starts with a flag that is 1 if the
- * block is valid and ends with a checksum over all bytes before.
+ * The layout of the OV48B and OV8856 modules. A block starts with a flag that is
+ * 1 if the block is valid and ends with a checksum over all bytes before.
  */
 struct Block {
 	const char *name;
@@ -98,12 +98,15 @@ ModuleData::LensPoint lensPoint(std::span<const uint8_t> data, size_t offset)
  */
 void ModuleData::parse(const std::string &sensorModel, std::span<const uint8_t> data)
 {
-	if (sensorModel != "ov48b" || data.empty()) {
+	/* Only this one can focus */
+	const bool focus = sensorModel == "ov48b";
+
+	if ((!focus && sensorModel != "ov8856") || data.empty()) {
 		LOG(MT6833Module, Info) << "No calibration of the module";
 		return;
 	}
 
-	if (isValid(data, kLensBlock)) {
+	if (focus && isValid(data, kLensBlock)) {
 		LensPoint close = lensPoint(data, kLensNear);
 		LensPoint distant = lensPoint(data, kLensFar);
 		if (close.first > distant.first && close.second > distant.second)
@@ -137,7 +140,7 @@ void ModuleData::parse(const std::string &sensorModel, std::span<const uint8_t> 
 		}
 	}
 
-	if (isValid(data, kPhaseBlock) &&
+	if (focus && isValid(data, kPhaseBlock) &&
 	    std::equal(kPhaseSlopesMagic.begin(), kPhaseSlopesMagic.end(),
 		       data.begin() + kPhaseSlopes)) {
 		phaseSlopes.emplace();

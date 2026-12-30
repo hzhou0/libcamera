@@ -21,13 +21,18 @@ namespace ipa::mt6833 {
 enum class RawBlock : uint16_t {
 	Blc,
 	Lsc,
+	ToneMap,
 	Wb,
 };
 
 enum class DipBlock : uint16_t {
 	Dm,
 	Ccm,
+	Dce,
 	Ggm,
+	Ggm3,
+	Iggm,
+	Lce,
 	Ynr,
 	Ee,
 	Cnr,
@@ -52,10 +57,15 @@ struct block_type<stage::id> {							\
 
 MT6833_DEFINE_BLOCK_TYPE(RawBlock, Blc, raw_params_blc, RAW_PARAMS_BLC);
 MT6833_DEFINE_BLOCK_TYPE(RawBlock, Lsc, raw_params_lsc, RAW_PARAMS_LSC);
+MT6833_DEFINE_BLOCK_TYPE(RawBlock, ToneMap, raw_params_tone_map, RAW_PARAMS_TONE_MAP);
 MT6833_DEFINE_BLOCK_TYPE(RawBlock, Wb, raw_params_wb, RAW_PARAMS_WB);
 MT6833_DEFINE_BLOCK_TYPE(DipBlock, Dm, dip_params_dm, DIP_PARAMS_DM);
 MT6833_DEFINE_BLOCK_TYPE(DipBlock, Ccm, dip_params_ccm, DIP_PARAMS_CCM);
 MT6833_DEFINE_BLOCK_TYPE(DipBlock, Ggm, dip_params_ggm, DIP_PARAMS_GGM);
+MT6833_DEFINE_BLOCK_TYPE(DipBlock, Ggm3, dip_params_ggm, DIP_PARAMS_GGM3);
+MT6833_DEFINE_BLOCK_TYPE(DipBlock, Iggm, dip_params_iggm, DIP_PARAMS_IGGM);
+MT6833_DEFINE_BLOCK_TYPE(DipBlock, Lce, dip_params_lce, DIP_PARAMS_LCE);
+MT6833_DEFINE_BLOCK_TYPE(DipBlock, Dce, dip_params_dce, DIP_PARAMS_DCE);
 MT6833_DEFINE_BLOCK_TYPE(DipBlock, Ynr, dip_params_ynr, DIP_PARAMS_YNR);
 MT6833_DEFINE_BLOCK_TYPE(DipBlock, Ee, dip_params_ee, DIP_PARAMS_EE);
 MT6833_DEFINE_BLOCK_TYPE(DipBlock, Cnr, dip_params_cnr, DIP_PARAMS_CNR);

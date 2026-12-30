@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -18,6 +19,7 @@
 #include <set>
 #include <string.h>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -76,10 +78,16 @@ constexpr unsigned int kStrideAlign = 16;
 constexpr unsigned int kCropAlignWidth = 16;
 constexpr unsigned int kCropAlignHeight = 4;
 
+constexpr unsigned int kLensParkStep = 16;
+constexpr std::chrono::milliseconds kLensParkDelay{ 10 };
+
 /* Pads of the raw unit */
 constexpr unsigned int kRawPadSink = 0;
 constexpr unsigned int kRawPadFull = 1;
 constexpr unsigned int kRawPadScaled = 2;
+constexpr unsigned int kRawPadStats = 3;
+constexpr unsigned int kRawPadToneMap = 4;
+constexpr unsigned int kRawPadParams = 5;
 
 struct RawFormat {
 	PixelFormat pixelFormat;
@@ -107,24 +115,50 @@ struct FrameInfo {
 
 	FrameBuffer *scaled;
 	FrameBuffer *stats;
+	/* From the raw unit to the IPA, and to the DIP */
+	FrameBuffer *toneMap;
 	FrameBuffer *rawParams;
 	FrameBuffer *dipParams;
 	/* The last request's result, for the DIP to read */
 	std::unique_ptr<FrameBuffer> previous;
+	FrameBuffer *dipStats;
 	/* Only with a photo */
 	FrameBuffer *full;
 	FrameBuffer *photoParams;
+	std::unique_ptr<FrameBuffer> photoToneMap;
+
+	bool usesToneMap;
+
+	/* What the raw unit has finished */
+	bool scaledReceived;
+	bool fullReceived;
+	bool statsReceived;
+	bool toneMapReceived;
 
 	bool rawParamsDone;
 	bool dipParamsDone;
 	bool previousDone;
+	bool toneMapDone;
+	bool dipStatsDone;
 	bool scaledDone;
 	bool fullDone;
 	bool photoParamsDone;
+	bool photoToneMapDone;
 	bool metadataDone;
 };
 
 using Buffers = std::vector<std::unique_ptr<FrameBuffer>>;
+
+/* Another buffer for the same memory, for a device to read */
+std::unique_ptr<FrameBuffer> bufferForReading(const std::vector<FrameBuffer::Plane> &memory)
+{
+	auto buffer = std::make_unique<FrameBuffer>(memory);
+	std::span<FrameMetadata::Plane> planes = buffer->_d()->metadata().planes();
+	for (const auto &[i, plane] : utils::enumerate(memory))
+		planes[i].bytesused = plane.length;
+
+	return buffer;
+}
 
 } /* namespace */
 
@@ -143,21 +177,29 @@ public:
 	int init(MediaPad *sink);
 	void updateControls();
 
+	/* The DIP needs it, but not the sensor's raw pictures */
+	bool toneMapActive() const { return yuvActive_ || photoActive_; }
+
 	void queuePendingRequests();
 	void cancelRequests();
+	void parkLens();
 
 	void frameStart(uint32_t sequence);
 	void fullReady(FrameBuffer *buffer);
 	void scaledReady(FrameBuffer *buffer);
 	void statsReady(FrameBuffer *buffer);
+	void toneMapReady(FrameBuffer *buffer);
 	void phaseReady(FrameBuffer *buffer);
 	void rawParamsReady(FrameBuffer *buffer);
 	void dipInputReady(FrameBuffer *buffer);
 	void dipOutputReady(FrameBuffer *buffer);
 	void dipParamsReady(FrameBuffer *buffer);
 	void dipPreviousReady(FrameBuffer *buffer);
+	void dipToneMapReady(FrameBuffer *buffer);
+	void dipStatsReady(FrameBuffer *buffer);
 	void photoInputReady(FrameBuffer *buffer);
 	void photoParamsReady(FrameBuffer *buffer);
+	void photoToneMapReady(FrameBuffer *buffer);
 
 	std::unique_ptr<CameraSensor> sensor_;
 	unsigned int seninfPad_ = 0;
@@ -185,15 +227,20 @@ private:
 
 	std::unique_ptr<FrameBuffer> takePrevious(const FrameBuffer *output);
 	FrameInfo *findFrame(FrameBuffer *buffer, FrameBuffer *FrameInfo::*member);
+	void processRaw(FrameInfo *info);
+	void startPreview(FrameInfo *info);
+	void startPhoto(FrameInfo *info);
 	void tryComplete(FrameInfo *info);
 
 	void paramsComputed(unsigned int frame, unsigned int rawBytesUsed,
 			    unsigned int dipBytesUsed, unsigned int photoBytesUsed,
-			    bool usesPrevious);
+			    bool usesPrevious, bool usesToneMap);
 	void phaseProcessed(unsigned int bufferId);
 	void metadataReady(unsigned int frame, const ControlList &metadata);
 	void setSensorControls(const ControlList &sensorControls);
 	void setLensPosition(unsigned int position);
+
+	unsigned int lensPosition_ = 0;
 };
 
 class MT6833CameraConfiguration : public CameraConfiguration
@@ -244,6 +291,7 @@ public:
 	std::unique_ptr<V4L2VideoDevice> full_;
 	std::unique_ptr<V4L2VideoDevice> scaled_;
 	std::unique_ptr<V4L2VideoDevice> stats_;
+	std::unique_ptr<V4L2VideoDevice> toneMap_;
 	std::unique_ptr<V4L2VideoDevice> rawParams_;
 	/* The sensor's pixels for phase detection, if there is a unit for them */
 	std::unique_ptr<V4L2VideoDevice> phase_;
@@ -254,12 +302,17 @@ public:
 	std::unique_ptr<V4L2VideoDevice> dipOutput_;
 	std::unique_ptr<V4L2VideoDevice> dipParams_;
 	std::unique_ptr<V4L2VideoDevice> dipPrevious_;
+	std::unique_ptr<V4L2VideoDevice> dipToneMap_;
+	std::unique_ptr<V4L2VideoDevice> dipStats_;
 	std::unique_ptr<V4L2VideoDevice> photoInput_;
 	std::unique_ptr<V4L2VideoDevice> photoOutput_;
 	std::unique_ptr<V4L2VideoDevice> photoParams_;
+	std::unique_ptr<V4L2VideoDevice> photoToneMap_;
 
 	std::queue<FrameBuffer *> freeScaled_;
 	std::queue<FrameBuffer *> freeStats_;
+	std::queue<FrameBuffer *> freeToneMap_;
+	std::queue<FrameBuffer *> freeDipStats_;
 	std::queue<FrameBuffer *> freeRawParams_;
 	std::queue<FrameBuffer *> freeDipParams_;
 	std::queue<FrameBuffer *> freeFull_;
@@ -273,7 +326,8 @@ private:
 		return static_cast<MT6833CameraData *>(camera->_d());
 	}
 
-	int setLinks(bool full, bool scaled);
+	int selectSensor(const MT6833CameraData *data);
+	int setLinks(bool full, bool scaled, bool toneMap);
 	int configureScaled(const V4L2SubdeviceFormat &sensorFormat,
 			    const StreamConfiguration &cfg);
 	int configureFull(const V4L2SubdeviceFormat &sensorFormat);
@@ -282,6 +336,8 @@ private:
 
 	int allocateBuffers(MT6833CameraData *data);
 	void freeBuffers(MT6833CameraData *data);
+	void connectSignals(MT6833CameraData *data);
+	void disconnectSignals(MT6833CameraData *data);
 	int startDevices(MT6833CameraData *data);
 	void stopDevices();
 
@@ -292,6 +348,8 @@ private:
 
 	Buffers scaledBuffers_;
 	Buffers statsBuffers_;
+	Buffers toneMapBuffers_;
+	Buffers dipStatsBuffers_;
 	Buffers rawParamsBuffers_;
 	Buffers dipParamsBuffers_;
 	Buffers fullBuffers_;
@@ -379,32 +437,31 @@ int MT6833CameraData::loadIPA()
 	return ret;
 }
 
-/*
- * The module's memory chip supplies the sensor's driver with calibration, so that
- * is where to find it.
- */
+/* The module's memory chip is on the same bus as the sensor. */
 std::vector<uint8_t> MT6833CameraData::readModuleData() const
 {
 	namespace fs = std::filesystem;
 
-	const std::string device = sysfs::charDevPath(sensor_->device()->deviceNode()) + "/device";
+	const std::string bus = sysfs::charDevPath(sensor_->device()->deviceNode()) + "/device/..";
 	std::error_code error;
 
-	for (const fs::directory_entry &entry : fs::directory_iterator(device, error)) {
-		if (entry.path().filename().string().find("supplier:nvmem-layout:"))
-			continue;
+	for (const fs::directory_entry &device : fs::directory_iterator(bus, error)) {
+		for (const fs::directory_entry &entry : fs::directory_iterator(device, error)) {
+			File file(entry.path() / "nvmem");
+			if (entry.is_symlink() || !file.exists())
+				continue;
 
-		File file(entry.path() / "supplier" / ".." / "nvmem");
-		if (!file.open(File::OpenModeFlag::ReadOnly)) {
-			LOG(MT6833, Warning) << "Can't read the module's memory chip: "
-					     << strerror(-file.error());
-			continue;
+			if (!file.open(File::OpenModeFlag::ReadOnly)) {
+				LOG(MT6833, Warning) << "Can't read the module's memory chip: "
+						     << strerror(-file.error());
+				continue;
+			}
+
+			std::vector<uint8_t> data(std::max<ssize_t>(file.size(), 0));
+			ssize_t size = file.read(data);
+			data.resize(std::max<ssize_t>(size, 0));
+			return data;
 		}
-
-		std::vector<uint8_t> data(std::max<ssize_t>(file.size(), 0));
-		ssize_t size = file.read(data);
-		data.resize(std::max<ssize_t>(size, 0));
-		return data;
 	}
 
 	return {};
@@ -453,12 +510,7 @@ std::unique_ptr<FrameBuffer> MT6833CameraData::takePrevious(const FrameBuffer *o
 			     last[0].offset == lastOutput_[0].offset))
 		return nullptr;
 
-	auto previous = std::make_unique<FrameBuffer>(last);
-	std::span<FrameMetadata::Plane> planes = previous->_d()->metadata().planes();
-	for (const auto &[i, plane] : utils::enumerate(last))
-		planes[i].bytesused = plane.length;
-
-	return previous;
+	return bufferForReading(last);
 }
 
 void MT6833CameraData::queuePendingRequests()
@@ -474,7 +526,9 @@ void MT6833CameraData::queuePendingRequests()
 	while (!pendingRequests_.empty()) {
 		if (handler->freeStats_.empty() || handler->freeRawParams_.empty() ||
 		    handler->freeDipParams_.empty() ||
-		    (yuvActive_ && handler->freeScaled_.empty()))
+		    (yuvActive_ && (handler->freeScaled_.empty() ||
+				    handler->freeDipStats_.empty())) ||
+		    (toneMapActive() && handler->freeToneMap_.empty()))
 			return;
 
 		Request *request = pendingRequests_.front();
@@ -492,12 +546,18 @@ void MT6833CameraData::queuePendingRequests()
 		if (yuvActive_)
 			info.scaled = take(handler->freeScaled_);
 		info.scaledDone = !yuvActive_;
+		if (toneMapActive())
+			info.toneMap = take(handler->freeToneMap_);
+		info.toneMapReceived = !info.toneMap;
 		/* Without a buffer for the result, the DIP has nothing to do. */
 		FrameBuffer *output = request->findBuffer(&yuvStream_);
 		info.dipParamsDone = !output;
 		if (output)
 			info.previous = takePrevious(output);
 		info.previousDone = !info.previous;
+		if (yuvActive_)
+			info.dipStats = take(handler->freeDipStats_);
+		info.dipStatsDone = !output;
 		if (photo) {
 			info.full = take(handler->freeFull_);
 			info.photoParams = take(handler->freePhotoParams_);
@@ -535,6 +595,8 @@ void MT6833CameraData::tryComplete(FrameInfo *info)
 	Request *request = info->request;
 
 	if (request->hasPendingBuffers() || !info->rawParamsDone || !info->dipParamsDone ||
+	    !info->toneMapReceived || !info->toneMapDone || !info->dipStatsDone ||
+	    !info->photoToneMapDone ||
 	    !info->previousDone || !info->scaledDone || !info->fullDone ||
 	    !info->photoParamsDone || !info->metadataDone)
 		return;
@@ -546,6 +608,10 @@ void MT6833CameraData::tryComplete(FrameInfo *info)
 	handler->freeDipParams_.push(info->dipParams);
 	if (info->scaled)
 		handler->freeScaled_.push(info->scaled);
+	if (info->toneMap)
+		handler->freeToneMap_.push(info->toneMap);
+	if (info->dipStats)
+		handler->freeDipStats_.push(info->dipStats);
 	if (info->full) {
 		handler->freeFull_.push(info->full);
 		handler->freePhotoParams_.push(info->photoParams);
@@ -558,7 +624,7 @@ void MT6833CameraData::tryComplete(FrameInfo *info)
 
 void MT6833CameraData::paramsComputed(unsigned int frame, unsigned int rawBytesUsed,
 				      unsigned int dipBytesUsed, unsigned int photoBytesUsed,
-				      bool usesPrevious)
+				      bool usesPrevious, bool usesToneMap)
 {
 	auto it = frames_.find(frame);
 	if (!running_ || it == frames_.end())
@@ -574,8 +640,14 @@ void MT6833CameraData::paramsComputed(unsigned int frame, unsigned int rawBytesU
 		info.previousDone = true;
 	}
 
+	info.usesToneMap = usesToneMap;
+	info.toneMapDone = !usesToneMap || !info.request->findBuffer(&yuvStream_);
+	info.photoToneMapDone = !usesToneMap || !info.full;
+
 	handler->rawParams_->queueBuffer(info.rawParams);
 	handler->stats_->queueBuffer(info.stats);
+	if (info.toneMap)
+		handler->toneMap_->queueBuffer(info.toneMap);
 	if (info.scaled)
 		handler->scaled_->queueBuffer(info.scaled);
 	if (FrameBuffer *full = info.request->findBuffer(&rawStream_))
@@ -606,8 +678,25 @@ void MT6833CameraData::setSensorControls(const ControlList &sensorControls)
 void MT6833CameraData::setLensPosition(unsigned int position)
 {
 	CameraLens *lens = sensor_->focusLens();
-	if (lens && running_)
-		lens->setFocusPosition(position);
+	if (!lens || !running_)
+		return;
+
+	lens->setFocusPosition(position);
+	lensPosition_ = position;
+}
+
+/* Holding a position takes power. In one go, the lens would hit its stop audibly. */
+void MT6833CameraData::parkLens()
+{
+	CameraLens *lens = sensor_->focusLens();
+	if (!lens)
+		return;
+
+	while (lensPosition_) {
+		lensPosition_ -= std::min(lensPosition_, kLensParkStep);
+		lens->setFocusPosition(lensPosition_);
+		std::this_thread::sleep_for(kLensParkDelay);
+	}
 }
 
 void MT6833CameraData::frameStart(uint32_t sequence)
@@ -627,22 +716,8 @@ void MT6833CameraData::fullReady(FrameBuffer *buffer)
 		return;
 
 	if (FrameInfo *info = findFrame(buffer, &FrameInfo::full)) {
-		PipelineHandlerMT6833 *handler = pipe();
-		FrameBuffer *output = info->request->findBuffer(&photoStream_);
-
-		/* No photo is better than one with an old or incomplete picture. */
-		if (buffer->metadata().status != FrameMetadata::FrameSuccess) {
-			output->_d()->cancel();
-			pipe()->completeBuffer(info->request, output);
-			info->fullDone = true;
-			info->photoParamsDone = true;
-			tryComplete(info);
-			return;
-		}
-
-		handler->photoParams_->queueBuffer(info->photoParams);
-		handler->photoOutput_->queueBuffer(output);
-		handler->photoInput_->queueBuffer(buffer);
+		info->fullReceived = true;
+		processRaw(info);
 		return;
 	}
 
@@ -660,6 +735,70 @@ void MT6833CameraData::scaledReady(FrameBuffer *buffer)
 	if (!running_ || !info)
 		return;
 
+	info->scaledReceived = true;
+	processRaw(info);
+}
+
+void MT6833CameraData::toneMapReady(FrameBuffer *buffer)
+{
+	FrameInfo *info = findFrame(buffer, &FrameInfo::toneMap);
+	if (!running_ || !info)
+		return;
+
+	info->toneMapReceived = true;
+	processRaw(info);
+}
+
+/* Everything that takes the raw unit's results also takes the tone map. */
+void MT6833CameraData::processRaw(FrameInfo *info)
+{
+	if (!info->toneMapReceived)
+		return;
+
+	if (info->statsReceived) {
+		info->statsReceived = false;
+		ipa_->processStats(info->id, info->stats->cookie(),
+				   info->toneMap ? info->toneMap->cookie() : 0,
+				   delayedCtrls_->get(info->stats->metadata().sequence));
+	}
+	if (info->fullReceived) {
+		info->fullReceived = false;
+		startPhoto(info);
+	}
+	/* The last one, as it may complete the request and free the frame. */
+	if (info->scaledReceived) {
+		info->scaledReceived = false;
+		startPreview(info);
+	}
+}
+
+void MT6833CameraData::startPhoto(FrameInfo *info)
+{
+	PipelineHandlerMT6833 *handler = pipe();
+	FrameBuffer *output = info->request->findBuffer(&photoStream_);
+
+	/* No photo is better than one with an old or incomplete picture. */
+	if (info->full->metadata().status != FrameMetadata::FrameSuccess) {
+		output->_d()->cancel();
+		pipe()->completeBuffer(info->request, output);
+		info->fullDone = true;
+		info->photoParamsDone = true;
+		info->photoToneMapDone = true;
+		return;
+	}
+
+	handler->photoParams_->queueBuffer(info->photoParams);
+	if (info->usesToneMap) {
+		std::span<const FrameBuffer::Plane> planes = info->toneMap->planes();
+		info->photoToneMap = bufferForReading({ planes.begin(), planes.end() });
+		handler->photoToneMap_->queueBuffer(info->photoToneMap.get());
+	}
+	handler->photoOutput_->queueBuffer(output);
+	handler->photoInput_->queueBuffer(info->full);
+}
+
+void MT6833CameraData::startPreview(FrameInfo *info)
+{
 	PipelineHandlerMT6833 *handler = pipe();
 	FrameBuffer *output = info->request->findBuffer(&yuvStream_);
 	if (!output) {
@@ -671,8 +810,11 @@ void MT6833CameraData::scaledReady(FrameBuffer *buffer)
 	handler->dipParams_->queueBuffer(info->dipParams);
 	if (info->previous)
 		handler->dipPrevious_->queueBuffer(info->previous.get());
+	if (info->usesToneMap)
+		handler->dipToneMap_->queueBuffer(info->toneMap);
+	handler->dipStats_->queueBuffer(info->dipStats);
 	handler->dipOutput_->queueBuffer(output);
-	handler->dipInput_->queueBuffer(buffer);
+	handler->dipInput_->queueBuffer(info->scaled);
 }
 
 void MT6833CameraData::phaseReady(FrameBuffer *buffer)
@@ -704,8 +846,8 @@ void MT6833CameraData::statsReady(FrameBuffer *buffer)
 	info->request->_d()->metadata().set(controls::SensorTimestamp,
 					    buffer->metadata().timestamp);
 
-	ipa_->processStats(info->id, buffer->cookie(),
-			   delayedCtrls_->get(buffer->metadata().sequence));
+	info->statsReceived = true;
+	processRaw(info);
 }
 
 void MT6833CameraData::rawParamsReady(FrameBuffer *buffer)
@@ -753,6 +895,42 @@ void MT6833CameraData::dipPreviousReady(FrameBuffer *buffer)
 		return;
 
 	it->second.previousDone = true;
+	tryComplete(&it->second);
+}
+
+void MT6833CameraData::dipToneMapReady(FrameBuffer *buffer)
+{
+	FrameInfo *info = findFrame(buffer, &FrameInfo::toneMap);
+	if (!running_ || !info)
+		return;
+
+	info->toneMapDone = true;
+	tryComplete(info);
+}
+
+void MT6833CameraData::dipStatsReady(FrameBuffer *buffer)
+{
+	FrameInfo *info = findFrame(buffer, &FrameInfo::dipStats);
+	if (!running_ || !info)
+		return;
+
+	const FrameMetadata &metadata = buffer->metadata();
+	if (metadata.status == FrameMetadata::FrameSuccess)
+		ipa_->processDipStats(buffer->cookie(), metadata.planes()[0].bytesused);
+
+	info->dipStatsDone = true;
+	tryComplete(info);
+}
+
+void MT6833CameraData::photoToneMapReady(FrameBuffer *buffer)
+{
+	auto it = std::find_if(frames_.begin(), frames_.end(), [&](const auto &frame) {
+		return frame.second.photoToneMap.get() == buffer;
+	});
+	if (!running_ || it == frames_.end())
+		return;
+
+	it->second.photoToneMapDone = true;
 	tryComplete(&it->second);
 }
 
@@ -910,12 +1088,31 @@ PipelineHandlerMT6833::generateConfiguration(Camera *camera, std::span<const Str
 	return config;
 }
 
-int PipelineHandlerMT6833::setLinks(bool full, bool scaled)
+/* The receiver takes one sensor at a time. */
+int PipelineHandlerMT6833::selectSensor(const MT6833CameraData *data)
 {
-	const std::array<std::tuple<std::string, unsigned int, bool>, 3> outputs{ {
+	for (bool enable : { false, true }) {
+		for (MediaPad *pad : seninf_->entity()->pads()) {
+			if (!(pad->flags() & MEDIA_PAD_FL_SINK) || pad->links().empty() ||
+			    (pad->index() == data->seninfPad_) != enable)
+				continue;
+
+			int ret = pad->links()[0]->setEnabled(enable);
+			if (ret)
+				return ret;
+		}
+	}
+
+	return 0;
+}
+
+int PipelineHandlerMT6833::setLinks(bool full, bool scaled, bool toneMap)
+{
+	const std::array<std::tuple<std::string, unsigned int, bool>, 4> outputs{ {
 		{ "mtk-raw raw", kRawPadFull, full },
 		{ "mtk-raw scaled", kRawPadScaled, scaled },
-		{ "mtk-raw stats", 3, true },
+		{ "mtk-raw stats", kRawPadStats, true },
+		{ "mtk-raw tone map", kRawPadToneMap, toneMap },
 	} };
 
 	for (const auto &[name, pad, enable] : outputs) {
@@ -928,7 +1125,8 @@ int PipelineHandlerMT6833::setLinks(bool full, bool scaled)
 			return ret;
 	}
 
-	MediaLink *link = rawMedia_->link("mtk-raw params", 0, "mtk-raw", 4);
+	MediaLink *link = rawMedia_->link("mtk-raw params", 0, "mtk-raw",
+					 kRawPadParams);
 	if (!link)
 		return -ENODEV;
 
@@ -1050,7 +1248,11 @@ int PipelineHandlerMT6833::configure(Camera *camera, CameraConfiguration *c)
 	data->yuvActive_ = yuvConfig;
 	data->photoActive_ = photoConfig;
 
-	int ret = setLinks(data->rawActive_ || data->photoActive_, data->yuvActive_);
+	int ret = selectSensor(data);
+	if (ret)
+		return ret;
+	ret = setLinks(data->rawActive_ || data->photoActive_, data->yuvActive_,
+		       data->toneMapActive());
 	if (ret)
 		return ret;
 
@@ -1090,6 +1292,12 @@ int PipelineHandlerMT6833::configure(Camera *camera, CameraConfiguration *c)
 	if (ret)
 		return ret;
 	configInfo.sensorControls = data->sensor_->controls();
+	if (yuvConfig) {
+		ret = raw_->getSelection(kRawPadSink, V4L2_SEL_TGT_CROP, &configInfo.crop);
+		if (ret)
+			return ret;
+		configInfo.outputSize = yuvConfig->size;
+	}
 
 	ControlList sensorControls;
 	ret = data->ipa_->configure(configInfo, &data->ipaControls_, &sensorControls);
@@ -1167,6 +1375,16 @@ int PipelineHandlerMT6833::allocateBuffers(MT6833CameraData *data)
 	ret = allocate(stats_.get(), statsBuffers_, freeStats_, true);
 	if (ret)
 		return ret;
+	if (data->toneMapActive()) {
+		ret = allocate(toneMap_.get(), toneMapBuffers_, freeToneMap_, true);
+		if (ret)
+			return ret;
+	}
+	if (data->yuvActive_) {
+		ret = allocate(dipStats_.get(), dipStatsBuffers_, freeDipStats_, true);
+		if (ret)
+			return ret;
+	}
 	data->ipa_->mapBuffers({ ipaBuffers_.begin() + numParams, ipaBuffers_.end() }, true);
 
 	if (phase_) {
@@ -1192,6 +1410,9 @@ int PipelineHandlerMT6833::allocateBuffers(MT6833CameraData *data)
 		ret = photoInput_->importBuffers(kBufferCount);
 		if (ret)
 			return ret;
+		ret = photoToneMap_->importBuffers(kBufferCount);
+		if (ret)
+			return ret;
 		ret = photoOutput_->importBuffers(data->photoStream_.configuration().bufferCount);
 		if (ret)
 			return ret;
@@ -1204,6 +1425,9 @@ int PipelineHandlerMT6833::allocateBuffers(MT6833CameraData *data)
 	if (ret)
 		return ret;
 	ret = dipInput_->importBuffers(kBufferCount);
+	if (ret)
+		return ret;
+	ret = dipToneMap_->importBuffers(kBufferCount);
 	if (ret)
 		return ret;
 
@@ -1225,6 +1449,8 @@ void PipelineHandlerMT6833::freeBuffers(MT6833CameraData *data)
 
 	freeScaled_ = {};
 	freeStats_ = {};
+	freeToneMap_ = {};
+	freeDipStats_ = {};
 	freeRawParams_ = {};
 	freeDipParams_ = {};
 	freeFull_ = {};
@@ -1232,6 +1458,8 @@ void PipelineHandlerMT6833::freeBuffers(MT6833CameraData *data)
 
 	scaledBuffers_.clear();
 	statsBuffers_.clear();
+	toneMapBuffers_.clear();
+	dipStatsBuffers_.clear();
 	rawParamsBuffers_.clear();
 	dipParamsBuffers_.clear();
 	fullBuffers_.clear();
@@ -1241,10 +1469,12 @@ void PipelineHandlerMT6833::freeBuffers(MT6833CameraData *data)
 	if (phase_)
 		phase_->releaseBuffers();
 	for (V4L2VideoDevice *device : { full_.get(), scaled_.get(), stats_.get(),
-					 rawParams_.get(), dipInput_.get(),
+					 toneMap_.get(), rawParams_.get(), dipInput_.get(),
 					 dipOutput_.get(), dipParams_.get(),
-					 dipPrevious_.get(), photoInput_.get(),
-					 photoOutput_.get(), photoParams_.get() })
+					 dipPrevious_.get(), dipToneMap_.get(),
+					 dipStats_.get(), photoInput_.get(),
+					 photoOutput_.get(), photoParams_.get(),
+					 photoToneMap_.get() })
 		device->releaseBuffers();
 }
 
@@ -1264,13 +1494,16 @@ int PipelineHandlerMT6833::startDevices(MT6833CameraData *data)
 	std::vector<V4L2VideoDevice *> devices;
 
 	if (data->yuvActive_)
-		devices = { dipParams_.get(), dipPrevious_.get(), dipOutput_.get(),
+		devices = { dipParams_.get(), dipPrevious_.get(), dipToneMap_.get(),
+			    dipStats_.get(), dipOutput_.get(),
 			    dipInput_.get(), scaled_.get() };
 	if (data->photoActive_)
-		devices.insert(devices.end(), { photoParams_.get(), photoOutput_.get(),
-						photoInput_.get() });
+		devices.insert(devices.end(), { photoParams_.get(), photoToneMap_.get(),
+						photoOutput_.get(), photoInput_.get() });
 	if (data->rawActive_ || data->photoActive_)
 		devices.push_back(full_.get());
+	if (data->toneMapActive())
+		devices.push_back(toneMap_.get());
 	devices.insert(devices.end(), { rawParams_.get(), stats_.get() });
 
 	for (V4L2VideoDevice *device : devices) {
@@ -1286,12 +1519,51 @@ void PipelineHandlerMT6833::stopDevices()
 {
 	if (phase_)
 		phase_->streamOff();
-	for (V4L2VideoDevice *device : { stats_.get(), rawParams_.get(), full_.get(),
+	for (V4L2VideoDevice *device : { stats_.get(), toneMap_.get(), rawParams_.get(), full_.get(),
 					 scaled_.get(), dipInput_.get(), dipOutput_.get(),
-					 dipPrevious_.get(), dipParams_.get(),
+					 dipPrevious_.get(), dipToneMap_.get(),
+					 dipStats_.get(), dipParams_.get(),
 					 photoInput_.get(), photoOutput_.get(),
-					 photoParams_.get() })
+					 photoToneMap_.get(), photoParams_.get() })
 		device->streamOff();
+}
+
+/* The devices serve one camera at a time. */
+void PipelineHandlerMT6833::connectSignals(MT6833CameraData *data)
+{
+	raw_->frameStart.connect(data, &MT6833CameraData::frameStart);
+	full_->bufferReady.connect(data, &MT6833CameraData::fullReady);
+	scaled_->bufferReady.connect(data, &MT6833CameraData::scaledReady);
+	stats_->bufferReady.connect(data, &MT6833CameraData::statsReady);
+	toneMap_->bufferReady.connect(data, &MT6833CameraData::toneMapReady);
+	if (phase_)
+		phase_->bufferReady.connect(data, &MT6833CameraData::phaseReady);
+	rawParams_->bufferReady.connect(data, &MT6833CameraData::rawParamsReady);
+	dipInput_->bufferReady.connect(data, &MT6833CameraData::dipInputReady);
+	dipOutput_->bufferReady.connect(data, &MT6833CameraData::dipOutputReady);
+	dipParams_->bufferReady.connect(data, &MT6833CameraData::dipParamsReady);
+	dipPrevious_->bufferReady.connect(data, &MT6833CameraData::dipPreviousReady);
+	dipToneMap_->bufferReady.connect(data, &MT6833CameraData::dipToneMapReady);
+	dipStats_->bufferReady.connect(data, &MT6833CameraData::dipStatsReady);
+	photoToneMap_->bufferReady.connect(data, &MT6833CameraData::photoToneMapReady);
+	photoInput_->bufferReady.connect(data, &MT6833CameraData::photoInputReady);
+	photoOutput_->bufferReady.connect(data, &MT6833CameraData::dipOutputReady);
+	photoParams_->bufferReady.connect(data, &MT6833CameraData::photoParamsReady);
+}
+
+void PipelineHandlerMT6833::disconnectSignals(MT6833CameraData *data)
+{
+	raw_->frameStart.disconnect(data);
+	if (phase_)
+		phase_->bufferReady.disconnect(data);
+	for (V4L2VideoDevice *device : { full_.get(), scaled_.get(), stats_.get(),
+					 toneMap_.get(), rawParams_.get(), dipInput_.get(),
+					 dipOutput_.get(), dipParams_.get(),
+					 dipPrevious_.get(), dipToneMap_.get(),
+					 dipStats_.get(), photoInput_.get(),
+					 photoOutput_.get(), photoParams_.get(),
+					 photoToneMap_.get() })
+		device->bufferReady.disconnect(data);
 }
 
 int PipelineHandlerMT6833::start(Camera *camera, [[maybe_unused]] const ControlList *controls)
@@ -1302,6 +1574,7 @@ int PipelineHandlerMT6833::start(Camera *camera, [[maybe_unused]] const ControlL
 	if (ret)
 		goto error;
 
+	connectSignals(data);
 	data->delayedCtrls_->reset();
 	data->lastOutput_.clear();
 	data->running_ = true;
@@ -1326,6 +1599,7 @@ error_stop:
 	raw_->setFrameStartEnabled(false);
 	data->ipa_->stop();
 error:
+	disconnectSignals(data);
 	data->running_ = false;
 	freeBuffers(data);
 	LOG(MT6833, Error) << "Failed to start camera " << camera->id();
@@ -1342,10 +1616,9 @@ void PipelineHandlerMT6833::stopDevice(Camera *camera)
 	raw_->setFrameStartEnabled(false);
 	data->ipa_->stop();
 
-	/* Holding a position takes power. */
-	if (CameraLens *lens = data->sensor_->focusLens())
-		lens->setFocusPosition(0);
+	data->parkLens();
 
+	disconnectSignals(data);
 	data->cancelRequests();
 	data->lastOutput_.clear();
 	freeBuffers(data);
@@ -1381,21 +1654,6 @@ int PipelineHandlerMT6833::createCamera(MediaPad *sink)
 		return ret;
 
 	MT6833CameraData *d = data.get();
-	raw_->frameStart.connect(d, &MT6833CameraData::frameStart);
-	full_->bufferReady.connect(d, &MT6833CameraData::fullReady);
-	scaled_->bufferReady.connect(d, &MT6833CameraData::scaledReady);
-	stats_->bufferReady.connect(d, &MT6833CameraData::statsReady);
-	if (phase_)
-		phase_->bufferReady.connect(d, &MT6833CameraData::phaseReady);
-	rawParams_->bufferReady.connect(d, &MT6833CameraData::rawParamsReady);
-	dipInput_->bufferReady.connect(d, &MT6833CameraData::dipInputReady);
-	dipOutput_->bufferReady.connect(d, &MT6833CameraData::dipOutputReady);
-	dipParams_->bufferReady.connect(d, &MT6833CameraData::dipParamsReady);
-	dipPrevious_->bufferReady.connect(d, &MT6833CameraData::dipPreviousReady);
-	photoInput_->bufferReady.connect(d, &MT6833CameraData::photoInputReady);
-	photoOutput_->bufferReady.connect(d, &MT6833CameraData::dipOutputReady);
-	photoParams_->bufferReady.connect(d, &MT6833CameraData::photoParamsReady);
-
 	std::set<Stream *> streams{ &d->yuvStream_, &d->rawStream_, &d->photoStream_ };
 	const std::string &id = d->sensor_->id();
 	registerCamera(Camera::create(std::move(data), id, streams));
@@ -1411,6 +1669,7 @@ bool PipelineHandlerMT6833::match(DeviceEnumerator *enumerator)
 	rawMatch.add("mtk-raw raw");
 	rawMatch.add("mtk-raw scaled");
 	rawMatch.add("mtk-raw stats");
+	rawMatch.add("mtk-raw tone map");
 	rawMatch.add("mtk-raw params");
 
 	DeviceMatch dipMatch("mtk-dip");
@@ -1418,9 +1677,12 @@ bool PipelineHandlerMT6833::match(DeviceEnumerator *enumerator)
 	dipMatch.add("mtk-dip output");
 	dipMatch.add("mtk-dip params");
 	dipMatch.add("mtk-dip previous");
+	dipMatch.add("mtk-dip tone map");
+	dipMatch.add("mtk-dip stats");
 	dipMatch.add("mtk-dip photo input");
 	dipMatch.add("mtk-dip photo output");
 	dipMatch.add("mtk-dip photo params");
+	dipMatch.add("mtk-dip photo tone map");
 
 	rawMedia_ = acquireMediaDevice(enumerator, rawMatch);
 	if (!rawMedia_)
@@ -1441,6 +1703,10 @@ bool PipelineHandlerMT6833::match(DeviceEnumerator *enumerator)
 	scaled_ = V4L2VideoDevice::fromEntityName(rawMedia_.get(), "mtk-raw scaled");
 	stats_ = V4L2VideoDevice::fromEntityName(rawMedia_.get(), "mtk-raw stats");
 	rawParams_ = V4L2VideoDevice::fromEntityName(rawMedia_.get(), "mtk-raw params");
+	toneMap_ = V4L2VideoDevice::fromEntityName(rawMedia_.get(), "mtk-raw tone map");
+	dipToneMap_ = V4L2VideoDevice::fromEntityName(dipMedia_.get(), "mtk-dip tone map");
+	dipStats_ = V4L2VideoDevice::fromEntityName(dipMedia_.get(), "mtk-dip stats");
+	photoToneMap_ = V4L2VideoDevice::fromEntityName(dipMedia_.get(), "mtk-dip photo tone map");
 	dipInput_ = V4L2VideoDevice::fromEntityName(dipMedia_.get(), "mtk-dip input");
 	dipOutput_ = V4L2VideoDevice::fromEntityName(dipMedia_.get(), "mtk-dip output");
 	dipParams_ = V4L2VideoDevice::fromEntityName(dipMedia_.get(), "mtk-dip params");
@@ -1449,10 +1715,12 @@ bool PipelineHandlerMT6833::match(DeviceEnumerator *enumerator)
 	photoOutput_ = V4L2VideoDevice::fromEntityName(dipMedia_.get(), "mtk-dip photo output");
 	photoParams_ = V4L2VideoDevice::fromEntityName(dipMedia_.get(), "mtk-dip photo params");
 	for (V4L2VideoDevice *device : { full_.get(), scaled_.get(), stats_.get(),
-					 rawParams_.get(), dipInput_.get(),
+					 toneMap_.get(), rawParams_.get(), dipInput_.get(),
 					 dipOutput_.get(), dipParams_.get(),
-					 dipPrevious_.get(), photoInput_.get(),
-					 photoOutput_.get(), photoParams_.get() }) {
+					 dipPrevious_.get(), dipToneMap_.get(),
+					 dipStats_.get(), photoInput_.get(),
+					 photoOutput_.get(), photoParams_.get(),
+					 photoToneMap_.get() }) {
 		if (!device || device->open())
 			return false;
 	}

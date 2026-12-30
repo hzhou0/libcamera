@@ -13,6 +13,8 @@
 #include <libcamera/base/log.h>
 #include <libcamera/base/utils.h>
 
+#include "tables.h"
+
 /**
  * \file metering.h
  */
@@ -73,65 +75,6 @@ constexpr double kFlatPlace = 0.65;
 /* The place of the midtones between dark and bright where the boost starts and ends */
 constexpr double kBoostStart = 0.5;
 constexpr double kBoostEnd = 0.8;
-
-double ramp(double x, double start, double end)
-{
-	return std::clamp((x - start) / (end - start), 0.0, 1.0);
-}
-
-/* Blend \a eval(index) between the two nodes around \a x */
-template<typename Nodes, typename Eval>
-double interpolate(const Nodes &nodes, double x, Eval eval)
-{
-	auto next = std::upper_bound(nodes.begin(), nodes.end(), x);
-	if (next == nodes.begin())
-		return eval(0);
-	if (next == nodes.end())
-		return eval(nodes.size() - 1);
-
-	unsigned int i = next - nodes.begin();
-	double t = (x - nodes[i - 1]) / (nodes[i] - nodes[i - 1]);
-
-	return eval(i - 1) * (1 - t) + eval(i) * t;
-}
-
-double evalCurve(const std::vector<double> &nodes, const std::vector<double> &values,
-		 double x)
-{
-	return interpolate(nodes, x, [&](unsigned int i) { return values[i]; });
-}
-
-double evalTable(const std::vector<double> &rows, const std::vector<double> &columns,
-		 const std::vector<std::vector<double>> &values, double row, double column)
-{
-	return interpolate(rows, row, [&](unsigned int i) {
-		return evalCurve(columns, values[i], column);
-	});
-}
-
-bool parseCurve(const ValueNode &node, std::vector<double> &values, size_t size = 0)
-{
-	values = node.get<std::vector<double>>().value_or(std::vector<double>{});
-
-	return !values.empty() && (!size || values.size() == size);
-}
-
-bool parseNodes(const ValueNode &node, std::vector<double> &values)
-{
-	return parseCurve(node, values) &&
-	       std::is_sorted(values.begin(), values.end(), std::less_equal<>{});
-}
-
-bool parseTable(const ValueNode &node, std::vector<std::vector<double>> &values,
-		size_t rows, size_t columns)
-{
-	for (const auto &row : node.asList()) {
-		if (!parseCurve(row, values.emplace_back(), columns))
-			return false;
-	}
-
-	return values.size() == rows;
-}
 
 /* All colours after the white balance */
 Histogram colourHistogram(const mt6833_raw_stats *stats, const RGB<double> &gains)
