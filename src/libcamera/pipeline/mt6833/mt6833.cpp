@@ -30,6 +30,7 @@
 
 #include <libcamera/base/file.h>
 #include <libcamera/base/log.h>
+#include <libcamera/base/timer.h>
 #include <libcamera/base/utils.h>
 
 #include <libcamera/camera.h>
@@ -78,8 +79,9 @@ constexpr unsigned int kStrideAlign = 16;
 constexpr unsigned int kCropAlignWidth = 16;
 constexpr unsigned int kCropAlignHeight = 4;
 
-constexpr unsigned int kLensParkStep = 16;
-constexpr std::chrono::milliseconds kLensParkDelay{ 10 };
+/* In one go, the lens would leave or hit its stop audibly. */
+constexpr unsigned int kLensStep = 16;
+constexpr std::chrono::milliseconds kLensStepDelay{ 10 };
 
 /* Pads of the raw unit */
 constexpr unsigned int kRawPadSink = 0;
@@ -170,6 +172,7 @@ public:
 	MT6833CameraData(PipelineHandler *pipe)
 		: Camera::Private(pipe)
 	{
+		lensTimer_.timeout.connect(this, &MT6833CameraData::stepLens);
 	}
 
 	PipelineHandlerMT6833 *pipe();
@@ -182,7 +185,9 @@ public:
 
 	void queuePendingRequests();
 	void cancelRequests();
+	void startLens();
 	void parkLens();
+	unsigned int lensRestPosition() const;
 
 	void frameStart(uint32_t sequence);
 	void fullReady(FrameBuffer *buffer);
@@ -239,8 +244,12 @@ private:
 	void metadataReady(unsigned int frame, const ControlList &metadata);
 	void setSensorControls(const ControlList &sensorControls);
 	void setLensPosition(unsigned int position);
+	void stepLens();
 
 	unsigned int lensPosition_ = 0;
+	unsigned int lensTarget_ = 0;
+	bool lensStarting_ = false;
+	Timer lensTimer_;
 };
 
 class MT6833CameraConfiguration : public CameraConfiguration
@@ -675,27 +684,88 @@ void MT6833CameraData::setSensorControls(const ControlList &sensorControls)
 	delayedCtrls_->push(sensorControls);
 }
 
+/* A program that was killed leaves the lens where it was. */
+void MT6833CameraData::startLens()
+{
+	if (!sensor_->focusLens())
+		return;
+
+	lensPosition_ = lensRestPosition();
+	lensStarting_ = true;
+
+	for (const MediaEntity *entity : sensor_->entity()->ancillaryEntities()) {
+		if (entity->function() != MEDIA_ENT_F_LENS)
+			continue;
+
+		V4L2Subdevice subdev(entity);
+		if (subdev.open())
+			return;
+
+		static constexpr std::array<uint32_t, 1> ids{ V4L2_CID_FOCUS_ABSOLUTE };
+		const ControlList ctrls = subdev.getControls(ids);
+		if (ctrls.contains(V4L2_CID_FOCUS_ABSOLUTE))
+			lensPosition_ = ctrls.get(V4L2_CID_FOCUS_ABSOLUTE).get<int32_t>();
+		return;
+	}
+}
+
 void MT6833CameraData::setLensPosition(unsigned int position)
 {
 	CameraLens *lens = sensor_->focusLens();
 	if (!lens || !running_)
 		return;
 
+	lensTarget_ = position;
+	if (lensStarting_) {
+		if (!lensTimer_.isRunning())
+			stepLens();
+		return;
+	}
+
 	lens->setFocusPosition(position);
 	lensPosition_ = position;
 }
 
-/* Holding a position takes power. In one go, the lens would hit its stop audibly. */
+/* On the way to the first position. Later moves are up to the autofocus. */
+void MT6833CameraData::stepLens()
+{
+	if (lensPosition_ < lensTarget_)
+		lensPosition_ += std::min(lensTarget_ - lensPosition_, kLensStep);
+	else
+		lensPosition_ -= std::min(lensPosition_ - lensTarget_, kLensStep);
+
+	sensor_->focusLens()->setFocusPosition(lensPosition_);
+
+	lensStarting_ = lensPosition_ != lensTarget_;
+	if (lensStarting_)
+		lensTimer_.start(kLensStepDelay);
+}
+
+/* Where the lens is without power */
+unsigned int MT6833CameraData::lensRestPosition() const
+{
+	const ControlInfoMap &controls = sensor_->focusLens()->controls();
+
+	return controls.at(V4L2_CID_FOCUS_ABSOLUTE).def().get<int32_t>();
+}
+
+/* Holding another position takes power. */
 void MT6833CameraData::parkLens()
 {
 	CameraLens *lens = sensor_->focusLens();
 	if (!lens)
 		return;
 
-	while (lensPosition_) {
-		lensPosition_ -= std::min(lensPosition_, kLensParkStep);
+	lensTimer_.stop();
+
+	const unsigned int rest = lensRestPosition();
+	while (lensPosition_ != rest) {
+		if (lensPosition_ < rest)
+			lensPosition_ += std::min(rest - lensPosition_, kLensStep);
+		else
+			lensPosition_ -= std::min(lensPosition_ - rest, kLensStep);
 		lens->setFocusPosition(lensPosition_);
-		std::this_thread::sleep_for(kLensParkDelay);
+		std::this_thread::sleep_for(kLensStepDelay);
 	}
 }
 
@@ -1579,6 +1649,7 @@ int PipelineHandlerMT6833::start(Camera *camera, [[maybe_unused]] const ControlL
 	data->lastOutput_.clear();
 	data->running_ = true;
 	data->phaseStarted_ = false;
+	data->startLens();
 
 	ret = data->ipa_->start();
 	if (ret)
@@ -1598,6 +1669,7 @@ error_stop:
 	stopDevices();
 	raw_->setFrameStartEnabled(false);
 	data->ipa_->stop();
+	data->parkLens();
 error:
 	disconnectSignals(data);
 	data->running_ = false;
